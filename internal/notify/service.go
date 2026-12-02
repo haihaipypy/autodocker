@@ -1947,9 +1947,9 @@ func (s *Service) createUpdateTask(n *model.Notification, triggeredBy string) (i
 	if n.ContainerID == "" {
 		return 0, errors.New("该监控项没有关联的本地容器，无法执行更新")
 	}
-	if s.up.Busy() {
-		return 0, errors.New("已有更新任务正在执行，请稍后重试")
-	}
+	// 这里不再「忙就拒绝」：多个容器同时点更新时，后面的会自动排队，
+	// 等上一个结束后接着跑（排队逻辑在 updater.Run 里）。唯一还要拦的，
+	// 是**同一个容器**已经有任务在跑 —— 那才是真的重复提交。
 	if busy, err := s.st.HasRunningTask(n.ContainerID); err == nil && busy {
 		return 0, errors.New("该容器已有进行中的更新任务")
 	}

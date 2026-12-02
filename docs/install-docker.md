@@ -120,6 +120,7 @@ docker compose up -d --build
 | `WATCH` | 额外监控本机没有运行的镜像，逗号分隔，例如 `nginx:1.25,redis:7.2` |
 | `ROLLBACK_ON_FAILURE` | 更新失败是否自动回滚，默认 `true` |
 | `KEEP_OLD_CONTAINER` | 更新成功后是否保留旧容器（默认删除）。调试期建议开 |
+| `PRUNE_OLD_IMAGE` | 更新成功后是否删掉被替换下来的旧镜像（默认 `true`）。只在确认成功、且没有任何容器（含已停止的）引用它时才删；删除失败只记日志，不影响更新结果 |
 | `HEALTH_CHECK_WAIT` | 新容器启动后的健康检查观察窗口（秒），默认 20。容器自带 HEALTHCHECK 时按 `start_period + interval × retries` 自动延长，且不短于 120 秒，这里填的是下限。窗口内的 `unhealthy` 只算「还在启动」，到期仍未恢复才回滚 |
 | `REGISTRY_MIRROR` | Docker Hub 加速地址，可填多个、逗号分隔、按序回退，例如 `docker.1ms.run,docker.1panel.live`。留空时按「守护进程 `registry-mirrors` → 内置默认」依次兜底。**只作用于 Docker Hub**，ghcr.io / quay.io / 私有仓库仍直连 |
 | `REGISTRY_AUTH` | 私有仓库凭据，形如 `docker.io=user:pass,ghcr.io=ghp_xxx` |

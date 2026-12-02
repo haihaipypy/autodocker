@@ -128,6 +128,7 @@ func run() error {
 		HealthCheckWait:   cfg.HealthCheckWait,
 		RollbackOnFailure: cfg.RollbackOnFailure,
 		KeepOldContainer:  cfg.KeepOldContainer,
+		PruneOldImage:     cfg.PruneOldImage,
 		SelfContainer:     cfg.SelfContainer,
 		SelfContainerID:   cfg.SelfContainerID,
 	}, logger)
@@ -181,6 +182,15 @@ func run() error {
 				return false, 0
 			}
 			return srv.NodeOfflineAlert()
+		},
+		// 更新完删不删旧镜像也跟着设置页走：远端重建在 Agent 上执行，
+		// 不随指令带下去的话，用户在 Hub 关掉之后节点仍会照删。
+		PruneImage: func() bool {
+			srv := settingsOwner.Load()
+			if srv == nil {
+				return true // 页面还没建好，与设置默认值保持一致
+			}
+			return srv.PruneOldImage()
 		},
 		PushText: func(pctx context.Context, title, body string) {
 			if _, err := nt.Push(pctx, notify.PushRequest{Title: title, Body: body}); err != nil {
@@ -368,6 +378,7 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 		HealthCheckWait:   cfg.HealthCheckWait,
 		RollbackOnFailure: cfg.RollbackOnFailure,
 		KeepOldContainer:  cfg.KeepOldContainer,
+		PruneOldImage:     cfg.PruneOldImage,
 		SelfContainer:     cfg.SelfContainer,
 		SelfContainerID:   cfg.SelfContainerID,
 	}, logger)

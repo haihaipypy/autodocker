@@ -31,8 +31,16 @@ type Options struct {
 	HealthCheckWait   time.Duration
 	RollbackOnFailure bool
 	KeepOldContainer  bool
-	SelfContainer     string
-	SelfContainerID   string
+
+	// PruneOldImage 更新确认成功后，删掉这一轮被替换下来的旧镜像。
+	//
+	// 只删「这一轮真的换下去的那一个」，且必须同时满足：新容器已经确认起来、
+	// 旧容器已经清掉、全机器再没有任何容器（含已停止的）引用它。
+	// 一条不满足就留着 —— 删镜像不像删容器，删了要重新拉几百兆。
+	PruneOldImage bool
+
+	SelfContainer   string
+	SelfContainerID string
 }
 
 // Request 一次更新请求。
@@ -42,6 +50,12 @@ type Request struct {
 	ContainerID   string
 	ContainerName string
 	TriggeredBy   string
+
+	// PruneOldImage 覆盖本次更新的「删旧镜像」开关，nil 表示用全局配置。
+	//
+	// 远端节点的重建由 Hub 下发，开关却在 Hub 上 —— 只能随请求带下来，
+	// 否则节点那边读的永远是它自己启动时的环境变量。
+	PruneOldImage *bool
 
 	// OnProgress 每一步的进度回调，可为 nil。
 	//
@@ -69,6 +83,11 @@ type PullRequest struct {
 }
 
 // Updater 更新执行器。同一时刻只允许一个更新在跑，避免并发重建互相踩踏。
+//
+// 后面的更新请求不会立刻被拒 —— 它们会排队等上一个任务结束再自动续跑
+// （Run / Pull 共用一把锁，抢不到就 block 到轮到自己）。要真正「拒绝」得
+// 在更高层用 Busy() 判断：比如批量更新撞锁是「等它跑完」，单条更新撞锁
+// 现在是「排队」，语义已经不一样了。
 type Updater struct {
 	dk  *dockerx.Client
 	st  *store.Store
@@ -77,12 +96,83 @@ type Updater struct {
 
 	mu      sync.Mutex
 	running bool
+	queue   *waitQueue
 }
 
 // New 构造更新执行器。
 func New(dk *dockerx.Client, st *store.Store, opt Options, logger *slog.Logger) *Updater {
 	opt = withDefaults(opt)
-	return &Updater{dk: dk, st: st, opt: opt, log: logger}
+	return &Updater{dk: dk, st: st, opt: opt, log: logger, queue: newWaitQueue()}
+}
+
+// waitQueue 让后到的更新请求排队：每个请求占一个槽，当前一个槽的 close 被
+// 触发时，这个槽上的等待者被唤醒。锁转交给下一个槽是「先进先出」的。
+type waitQueue struct {
+	mu    sync.Mutex
+	slots []chan struct{}
+}
+
+func newWaitQueue() *waitQueue { return &waitQueue{} }
+
+// enqueue 返回一个信号通道，并把它排进队尾。
+func (q *waitQueue) enqueue() chan struct{} {
+	ch := make(chan struct{})
+	q.mu.Lock()
+	q.slots = append(q.slots, ch)
+	q.mu.Unlock()
+	return ch
+}
+
+// dequeue 弹出队首（当前正在执行的那个）槽并 close 它，唤醒所有等它的人。
+func (q *waitQueue) dequeue() {
+	q.mu.Lock()
+	if len(q.slots) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	ch := q.slots[0]
+	q.slots = q.slots[1:]
+	q.mu.Unlock()
+	close(ch)
+}
+
+// front 返回队首槽；队列为空时返回 nil。调用方靠它判断「我是不是第一个」。
+func (q *waitQueue) front() chan struct{} {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.slots) == 0 {
+		return nil
+	}
+	return q.slots[0]
+}
+
+// acquire 占位并等待轮到自己。返回 nil 表示当前没有其他任务、直接开始；
+// 否则返回一个信号通道，等它被 close 就轮到自己了。
+//
+// 与 running 布尔 + mutex 分工：running 表示「此刻确实有一个任务在跑」，
+// 队列表示「后面还排了几个」。acquire 里如果发现队首不是我，说明前面
+// 还有人在跑，就等着它的槽被 close —— 那人结束时会 dequeue 掉自己的槽。
+func (u *Updater) acquire() chan struct{} {
+	ch := u.queue.enqueue()
+	u.mu.Lock()
+	if !u.running && u.queue.front() == ch {
+		// 没有人在跑、且我排在队首：这个槽我自己消费掉，直接开工。
+		u.running = true
+		u.mu.Unlock()
+		// 这个槽不会有人等（它本来就是队首），直接弹出，省得泄漏。
+		u.queue.dequeue()
+		return nil
+	}
+	u.mu.Unlock()
+	return ch
+}
+
+// release 结束一个任务：清掉 running，把自己的槽（若还在）弹出并唤醒下一个。
+func (u *Updater) release() {
+	u.mu.Lock()
+	u.running = false
+	u.mu.Unlock()
+	u.queue.dequeue()
 }
 
 func withDefaults(opt Options) Options {
@@ -114,22 +204,39 @@ func (u *Updater) Busy() bool {
 
 // Run 执行一次容器更新，阻塞至结束。
 // 返回非空 error 表示更新未成功（可能已回滚）。
+//
+// 同一时刻只有一个更新在跑：如果上一个还没结束，本调用会**排队等待**，
+// 上一个结束后自动续跑，而不是立刻报「已有更新任务正在执行」。
 func (u *Updater) Run(ctx context.Context, req Request) error {
-	u.mu.Lock()
-	if u.running {
-		u.mu.Unlock()
-		err := errors.New("已有更新任务正在执行，请稍后重试")
-		_ = u.st.FinishTask(req.TaskID, model.TaskFailed, "", err.Error())
-		return err
-	}
-	u.running = true
-	opt := u.opt
-	u.mu.Unlock()
-	defer func() {
+	// 排队占位：没人跑时直接开工，有人跑时等它的槽被唤醒。
+	wait := u.acquire()
+	if wait != nil {
+		u.log.Info("更新排队等待", "task_id", req.TaskID, "container", req.ContainerName)
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			// 等太久（上层给了超时）或被取消：任务作废，不等了。
+			u.mu.Lock()
+			u.running = false
+			u.mu.Unlock()
+			u.queue.dequeue()
+			err := ctx.Err()
+			_ = u.st.FinishTask(req.TaskID, model.TaskFailed, "", "排队等待被取消："+err.Error())
+			return err
+		}
+		// 轮到自己了：把 running 立起来（acquire 的队首分支没走到，这里补上）。
 		u.mu.Lock()
-		u.running = false
+		u.running = true
 		u.mu.Unlock()
-	}()
+	}
+	opt := u.opt
+	defer u.release()
+
+	// 本次请求可以覆盖「删旧镜像」这一项：远端节点的开关在 Hub 那边。
+	pruneAfter := opt.PruneOldImage
+	if req.PruneOldImage != nil {
+		pruneAfter = *req.PruneOldImage
+	}
 
 	logf := func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
@@ -317,6 +424,13 @@ func (u *Updater) Run(ctx context.Context, req Request) error {
 	}
 	logf("更新完成：%s 已运行在新镜像上", origName)
 
+	// 旧镜像的清理放在「确认成功」之后，且独立成一步：
+	// 它失败与否都不能影响这次更新的结论 —— 镜像留在磁盘上只是占点空间，
+	// 而把「更新成功」改成「更新失败」会让用户以为容器没换过来。
+	if pruneAfter {
+		u.pruneReplacedImage(ctx, insp.Image, newID, req.ImageRef, logf)
+	}
+
 	// 刷新监控项：容器号变了，引用也可能变（v3.6.0 → v3.7.0 这类升 tag 的重建）。
 	u.refreshMonitor(ctx, req, newID, origName)
 
@@ -473,21 +587,26 @@ func (u *Updater) refreshMonitor(ctx context.Context, req Request, newID, name s
 // 那份换成新的，没有容器需要重启，也就没有回滚一说。
 // 它与 Run 共用同一把互斥锁 —— 让拉取和重建错开，免得两边同时折腾同一批镜像层。
 func (u *Updater) Pull(ctx context.Context, req PullRequest) error {
-	u.mu.Lock()
-	if u.running {
-		u.mu.Unlock()
-		err := errors.New("已有更新任务正在执行，请稍后重试")
-		_ = u.st.FinishTask(req.TaskID, model.TaskFailed, "", err.Error())
-		return err
-	}
-	u.running = true
-	opt := u.opt
-	u.mu.Unlock()
-	defer func() {
+	wait := u.acquire()
+	if wait != nil {
+		u.log.Info("拉取排队等待", "task_id", req.TaskID, "image", req.ImageRef)
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			u.mu.Lock()
+			u.running = false
+			u.mu.Unlock()
+			u.queue.dequeue()
+			err := ctx.Err()
+			_ = u.st.FinishTask(req.TaskID, model.TaskFailed, "", "排队等待被取消："+err.Error())
+			return err
+		}
 		u.mu.Lock()
-		u.running = false
+		u.running = true
 		u.mu.Unlock()
-	}()
+	}
+	opt := u.opt
+	defer u.release()
 
 	logf := func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
@@ -561,6 +680,65 @@ func (u *Updater) Pull(ctx context.Context, req PullRequest) error {
 
 	_ = u.st.FinishTask(req.TaskID, model.TaskSuccess, "", "")
 	return nil
+}
+
+// pruneReplacedImage 删除这一轮更新替换下来的旧镜像。
+//
+// 安全性靠三道门，任何一道没过就原地留下：
+//
+//  1. 退出码先说清楚要删哪个 —— oldImageID 是**更新前那个容器实际用的镜像编号**，
+//     不是「引用字符串对应的镜像」。同 tag 被重推内容时新旧引用完全一样，
+//     靠引用比较会把「新镜像」删掉，那才是灾难。
+//  2. 新容器必须真的落在另一个镜像上。拿不到新容器编号时就当没换成，不删。
+//  3. 全机器扫一遍容器（含已停止的）—— 只要还有任何一个引用它就不删。
+//     这里不用 force：Docker 自己会拒绝删被引用的镜像，比我们先判断更可靠。
+//     保留旧容器（KEEP_OLD_CONTAINER 或健康检查未确认）时正是靠这一条兜住的。
+//
+// 顺带一个好处：被多个 tag 指向的镜像因为还挂着别的 tag，Docker 也不会删它。
+// 失败只记一行日志，绝不往上抛 —— 磁盘没省下来不该算更新失败。
+func (u *Updater) pruneReplacedImage(ctx context.Context, oldImageID, newID, newRef string, logf func(string, ...any)) {
+	if oldImageID == "" {
+		return
+	}
+	// 新容器的镜像编号以它自己的 inspect 为准；读不到再退回按引用查一次。
+	newImageID := ""
+	if insp, err := u.dk.InspectContainer(ctx, newID); err == nil && insp != nil {
+		newImageID = insp.Image
+	}
+	if newImageID == "" {
+		newImageID = u.imageIDForRef(ctx, newRef)
+	}
+	if newImageID == "" {
+		logf("旧镜像 %s 未清理：无法确认新容器用的是哪个镜像", shortID(oldImageID))
+		return
+	}
+	if sameImageID(oldImageID, newImageID) {
+		return
+	}
+
+	// 用一个独立的短超时：这一步在收尾，不该因为 Docker 卡住让任务迟迟不结束。
+	listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	containers, err := u.dk.ListContainers(listCtx)
+	if err != nil {
+		logf("旧镜像 %s 未清理：读取容器列表失败（%v）", shortID(oldImageID), err)
+		return
+	}
+	for _, c := range containers {
+		if sameImageID(c.ImageID, oldImageID) {
+			logf("旧镜像 %s 仍被容器 %s 使用，保留", shortID(oldImageID), c.Name)
+			return
+		}
+	}
+
+	rmCtx, cancelRm := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelRm()
+	// force=false：被引用时让 Docker 报错，而不是连别的 tag 一起抹掉。
+	if err := u.dk.RemoveImage(rmCtx, oldImageID, false); err != nil {
+		logf("旧镜像 %s 未能删除（%v），可稍后在「镜像」页清理", shortID(oldImageID), err)
+		return
+	}
+	logf("已删除被替换的旧镜像 %s", shortID(oldImageID))
 }
 
 // rollback 把现场恢复到更新之前：删掉新容器、旧容器改回原名并（必要时）重新启动。

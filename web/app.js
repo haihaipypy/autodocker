@@ -11,9 +11,12 @@ const state = {
   tasks: [],
   notifications: [],
   settings: null,
-  tab: 'containers',
+  tab: 'home',
   containerSearch: '',
   imageSearch: '',
+  // 容器页右栏当前选中的监控项 id。
+  // 轮询每 5 秒重渲染一次列表，靠它把选中状态留住，否则详情栏会自己跳走。
+  selContainer: null,
   // 镜像页勾选的镜像 ID。清理是批量操作，靠它决定删哪些。
   picked: new Set(),
   // 自检结果：当前版本、有没有新版本、更新内容与两套升级步骤
@@ -289,86 +292,452 @@ function badge(map, key) {
 
 /* ---------- 渲染 ---------- */
 
-// 首页这排数字说的是**容器**，不是镜像。
-// 镜像页讲「磁盘上有什么、能不能清」，容器页讲「在跑的东西该不该更新」，
-// 顶部这条跟着「该不该更新」走。标签也写明白，免得看的人以为数错了。
-// 「未使用镜像」是唯一一格讲磁盘的：它对应镜像页那批可以清理的行，
-// 单独放在这里是因为「有更新」与「可选更新」说的都是同一件事（有新版），
-// 并排放着看的人会以为数重了。
+// renderStats 现在只做总装：顶栏那颗状态灯 + 主页整屏 + 标签页角标。
+// 数据还是同一份 /api/stats，口径也没变 —— 变的是呈现方式：
+// 五个光秃秃的数字换成一屏能扫完的图表，光看数字看不出「严重到什么程度」。
 function renderStats() {
-  const s = state.stats || {};
-  // 「有更新」这一格说的是「你总共还欠多少个容器要更新」，所以要把远程节点算进来 ——
-  // 只管本机的话，接了三台 NAS 的人得挨个点开节点页才知道真实工作量。
-  // 本机与节点分开留着，是为了标签上能注明其中多少来自节点：数字合在一起、
-  // 点进容器页却只数出本机那几个，最容易让人以为哪里算错了。
-  const localUpdates = s.update_available || 0;
-  const nodeUpdates = s.node_update || 0;
-  const items = [
-    { label: '监控容器', value: s.total || 0, cls: '' },
-    {
-      label: nodeUpdates > 0 ? `有更新 · 含节点 ${nodeUpdates}` : '有更新',
-      value: localUpdates + nodeUpdates,
-      cls: 'warn',
-      title: nodeUpdates > 0 ? `本机 ${localUpdates} + 远程节点 ${nodeUpdates}` : '',
-    },
-    // 后端读不到 Docker 时给 null —— 显示「—」，别拿 0 假装「没有可清理的」
-    { label: '未使用镜像', value: s.unused_images == null ? '—' : s.unused_images, cls: 'info' },
-    { label: '未读通知', value: s.unread || 0, cls: 'accent' },
-    { label: '已是最新', value: s.up_to_date || 0, cls: 'ok' },
-  ];
-  $('#stats').innerHTML = items.map((it) => `
-    <div class="stat ${it.cls}"${it.title ? ` title="${esc(it.title)}"` : ''}>
-      <div class="stat-value">${it.value}</div>
-      <div class="stat-label">${it.label}</div>
-    </div>
-  `).join('');
-
-  const statusEl = $('#global-status');
-  statusEl.title = '';
-  if (s.updating) {
-    statusEl.textContent = '更新执行中';
-    statusEl.className = 'pill info';
-  } else if (s.scanning) {
-    statusEl.textContent = '扫描中';
-    statusEl.className = 'pill info';
-  } else {
-    // 多个渠道可能同时配好了，胶囊只写「已连接」，具体是哪几个挂 title 上。
-    // 写死渠道名（「飞书 已连接」）在同时配了别的渠道时是错的。
-    const chans = (s.notify_channels || []).filter((c) => c.configured);
-    const active = chans.filter((c) => c.enabled);
-    // 关掉的渠道说「已暂停」而不是「未连接」：
-    // 后者会让人以为坏了，跑去改配置；实际只是自己关的，配置好着呢。
-    const textOf = (c) => {
-      if (!c.enabled) return '已暂停';
-      return c.online ? '已连接' : '未连接' + (c.error ? '（' + shortErr(c.error, 60) + '）' : '');
-    };
-    const lines = chans.map((c) => c.name + '：' + textOf(c));
-
-    if (!chans.length) {
-      statusEl.textContent = '通知渠道未配置';
-      statusEl.className = 'pill warn';
-    } else if (!active.length) {
-      // 全都关着：不是故障，是用户的选择。文案别写成「未连接」。
-      statusEl.textContent = '通知已暂停';
-      statusEl.className = 'pill warn';
-      statusEl.title = lines.join('\n');
-    } else if (active.some((c) => c.online)) {
-      statusEl.textContent = '已连接';
-      statusEl.className = 'pill ok';
-      statusEl.title = lines.join('\n');
-    } else {
-      statusEl.textContent = '未连接';
-      statusEl.className = 'pill warn';
-      // 完整原因挂在 title 上，鼠标停一下就能看到，不用翻设置页。
-      // 飞书那条给不出具体原因（它的 SDK 没有可读的错误状态），
-      // 但也不能因此整行消失 —— 否则双渠道里飞书掉了，悬停只看得到钉钉的错。
-      statusEl.title = active
-        .filter((c) => !c.online)
-        .map((c) => c.name + '：' + (c.error || '链路未就绪，稍等片刻或查看容器日志'))
-        .join('\n') || lines.join('\n');
-    }
-  }
+  renderTopStatus();
+  renderHome();
+  renderTabCounts();
 }
+
+// 顶栏状态灯：扫描 / 更新中，以及通知渠道连没连上。
+function renderTopStatus() {
+  const s = state.stats || {};
+  const el = $('#global-status');
+  if (!el) return;
+  el.title = '';
+
+  const set = (cls, text, title) => {
+    el.className = 'top-state ' + (cls || '');
+    el.innerHTML = `<span class="led ${cls === 'warn' ? 'warn' : (cls === 'ok' ? 'ok' : 'info')}"></span>${esc(text)}`;
+    if (title) el.title = title;
+  };
+
+  if (s.updating) return set('', '更新执行中');
+  if (s.scanning) return set('', '扫描中');
+
+  // 多个渠道可能同时配好了，这里只写「已连接」，具体是哪几个挂 title 上。
+  // 写死渠道名（「飞书 已连接」）在同时配了别的渠道时是错的。
+  const chans = (s.notify_channels || []).filter((c) => c.configured);
+  const active = chans.filter((c) => c.enabled);
+  // 关掉的渠道说「已暂停」而不是「未连接」：后者会让人以为坏了，跑去改配置。
+  const textOf = (c) => {
+    if (!c.enabled) return '已暂停';
+    return c.online ? '已连接' : '未连接' + (c.error ? '（' + shortErr(c.error, 60) + '）' : '');
+  };
+  const lines = chans.map((c) => c.name + '：' + textOf(c));
+
+  if (!chans.length) return set('warn', '通知渠道未配置');
+  if (!active.length) return set('warn', '通知已暂停', lines.join('\n'));
+  if (active.some((c) => c.online)) return set('ok', '通知已连接', lines.join('\n'));
+  // 飞书那条给不出具体原因（它的 SDK 没有可读的错误状态），但不能因此整行消失 ——
+  // 否则双渠道里飞书掉了，悬停只看得到钉钉的错。
+  set('warn', '通知未连接', active
+    .filter((c) => !c.online)
+    .map((c) => c.name + '：' + (c.error || '链路未就绪，稍等片刻或查看容器日志'))
+    .join('\n') || lines.join('\n'));
+}
+
+// 标签页角标：有待更新就标数字，没有就留空。
+function renderTabCounts() {
+  const s = state.stats || {};
+  const set = (id, text) => {
+    const el = $('#' + id);
+    if (el) el.textContent = text || '';
+  };
+  const upd = (s.update_available || 0) + (s.new_version_tag || 0) + (s.node_update || 0);
+  set('tab-count-containers', upd ? String(upd) : '');
+  set('tab-count-nodes', state.nodes.length ? `${state.nodesOnline}/${state.nodes.length}` : '');
+  set('tab-count-notifications', s.unread ? String(s.unread) : '');
+}
+
+/* ---------- 主页（只读概览） ---------- */
+
+// 日期分桶一律按本地时区：用户看的是「今天更新了几个」，
+// 拿 UTC 切会把这些记录分到昨天去。
+function ymd(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const WEEKDAY = ['日', '一', '二', '三', '四', '五', '六'];
+
+function lastSevenDays() {
+  const now = new Date();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const out = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(base.getTime() - i * 86400000);
+    out.push({ d, key: ymd(d), label: i === 0 ? '今天' : WEEKDAY[d.getDay()], ok: 0, bad: 0 });
+  }
+  return out;
+}
+
+// 时间轴上的时间：今天只说时分，昨天带个「昨天」，更早写月日。
+function homeTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (isNaN(d.getTime()) || d.getFullYear() < 2000) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const now = new Date();
+  const sameDay = ymd(d) === ymd(now);
+  if (sameDay) return hm;
+  const y = new Date(now.getTime() - 86400000);
+  if (ymd(d) === ymd(y)) return '昨天 ' + hm;
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+}
+
+// 镜像占用：按镜像 ID 去重（一个镜像挂多个 tag 只算一份），
+// 只统计本机真实存在的镜像 —— 纯远端监控项不占磁盘。
+function imageUsage() {
+  const seen = new Set();
+  let bytes = 0, reclaim = 0, count = 0;
+  (state.images || []).forEach((i) => {
+    if (i.remote_only || !i.id || seen.has(i.id)) return;
+    seen.add(i.id);
+    bytes += i.size_bytes || 0;
+    if (!i.in_used) {
+      reclaim += i.size_bytes || 0;
+      count++;
+    }
+  });
+  return { bytes, reclaim, count };
+}
+
+// KPI 卡右上角那个环：把一个比例画出来，比在数字后面写「33%」直观。
+// r=19.1 时周长约 120，所以 dasharray 固定 120，靠 offset 控制填充长度。
+function ringSVG(ratio, color, size) {
+  const px = size || 42;
+  const pct = Math.max(0, Math.min(1, ratio || 0));
+  const offset = (120 * (1 - pct)).toFixed(1);
+  return `<svg class="ring" viewBox="0 0 42 42" width="${px}" height="${px}" aria-hidden="true">
+    <circle cx="21" cy="21" r="19.1" fill="none" stroke="var(--line)" stroke-width="3.8"/>
+    <circle cx="21" cy="21" r="19.1" fill="none" stroke="${color}" stroke-width="3.8"
+      stroke-dasharray="120" stroke-dashoffset="${offset}" stroke-linecap="round"
+      transform="rotate(-90 21 21)"/></svg>`;
+}
+
+function renderHome() {
+  const main = $('#home-main');
+  const side = $('#home-side');
+  if (!main || !side) return;
+
+  const s = state.stats || {};
+  const containers = state.containers || [];
+  const tasks = state.tasks || [];
+  const notifs = state.notifications || [];
+  const nodes = state.nodes || [];
+
+  const localUpd = (s.update_available || 0) + (s.new_version_tag || 0);
+  const nodeUpd = s.node_update || 0;
+  const totalUpd = localUpd + nodeUpd;
+  const totalC = s.total || 0;
+  const upToDate = s.up_to_date || 0;
+  const failC = s.unknown || 0;
+  const unread = s.unread || 0;
+  const nodeOffline = Math.max(0, nodes.length - state.nodesOnline);
+  const img = imageUsage();
+
+  // 待更新明细与检测失败明细都从容器列表里取：stats 只给个数，
+  // 而主页要写清「是哪几个」，否则用户还得点进容器页自己找。
+  const updList = containers.filter((c) => c.status === 'update_available' || c.status === 'new_version_tag');
+  const failList = containers.filter((c) => c.status === 'unknown' || c.status === 'check_error');
+
+  // 「有几台机器要动手」：待更新项散在各台机器上，只数真的有事的那几台。
+  // 写成「节点数 + 1」（本机）会把一台都没更新的机器也算进来 ——
+  // 4 项更新、4 台机器，看着像是每台都中招了。
+  const machinesWithUpd = (localUpd ? 1 : 0) + nodes.filter((n) => (n.update_count || 0) > 0).length;
+
+  // 一句话结论：这屏最重要的信息，放在最大的字号上。
+  let headline, headlineSub;
+  const scanTxt = (() => {
+    const sc = s.last_scan;
+    if (!sc || !hasTime(sc.finished_at)) return '';
+    const sec = Math.max(0, Math.round((new Date(sc.finished_at) - new Date(sc.started_at)) / 1000));
+    return `上次巡检 ${homeTime(sc.finished_at)} · 用时 ${sec} 秒`;
+  })();
+  const breakDown = [nodeUpd ? `节点 ${nodeUpd} 个` : '', localUpd ? `本机 ${localUpd} 个` : ''].filter(Boolean).join('，');
+  if (totalUpd > 0) {
+    headline = `<em>${totalUpd} 个容器</em>有新版本`;
+    headlineSub = [breakDown && '其中 ' + breakDown, scanTxt].filter(Boolean).join(' · ');
+  } else if (totalC === 0) {
+    headline = '还没有可监控的容器';
+    headlineSub = '挂载 docker.sock 之后点一次「扫描」，本机容器会自动出现在这里。';
+  } else {
+    headline = `<em>${totalC} 个容器</em>都是最新的`;
+    headlineSub = [scanTxt, failC ? `另有 ${failC} 个没查出结果` : ''].filter(Boolean).join(' · ');
+  }
+
+  const now = new Date();
+  const dateLine = `${now.getMonth() + 1} 月 ${now.getDate()} 日 · 周${WEEKDAY[now.getDay()]}` +
+    (s.scanning ? ' · 正在巡检' : '');
+
+  // 待更新卡片：最多 8 张，超出的用一句话收尾，别把主页铺成第二个容器页。
+  const updCards = updList.slice(0, 8).map((c) => {
+    const ver = c.latest_tag
+      ? `${esc(c.local_tag || '—')} → <b>${esc(c.latest_tag)}</b>`
+      : `${esc(c.local_tag || 'latest')} → <b>内容已更新</b>`;
+    return `<div class="ucard">
+      <div class="uc-top"><em>本机</em><span class="uc-ver">${ver}</span></div>
+      <div class="uc-name">${esc(c.container_name || '—')}</div>
+      <div class="uc-ref" title="${esc(c.reference || '')}">${esc(c.reference || '')}</div>
+    </div>`;
+  }).join('');
+  // 卡片只画本机这几张：远程节点的待更新项主页上没有明细，
+  // 不说一句用户会以为「节点 1 个」也在下面这些卡片里。
+  const moreUpd = [
+    updList.length > 8 ? `本机还有 ${updList.length - 8} 个，到「容器」页看完整清单。` : '',
+    nodeUpd ? `另有 ${nodeUpd} 个在远程节点上，到「节点」页处理。` : '',
+  ].filter(Boolean).map((t) => `<p class="field-hint" style="margin-top:12px">${t}</p>`).join('');
+
+  const failCards = failList.slice(0, 4).map((c) => `<div class="ucard bad">
+      <div class="uc-top"><em>本机</em><span class="uc-ver err" title="${esc(c.last_error || '')}">${esc(shortErr(c.last_error || '没有拿到检测结果', 120))}</span></div>
+      <div class="uc-name">${esc(c.container_name || '—')}</div>
+      <div class="uc-ref" title="${esc(c.reference || '')}">${esc(c.reference || '')}</div>
+    </div>`).join('');
+
+  // 近 7 天：从更新历史里数，一天两根颜色 —— 绿成功、红失败（含回滚）。
+  const days = lastSevenDays();
+  const dayMap = {};
+  days.forEach((d) => { dayMap[d.key] = d; });
+  tasks.forEach((t) => {
+    const d = new Date(t.created_at);
+    if (isNaN(d.getTime())) return;
+    const b = dayMap[ymd(d)];
+    if (!b) return;
+    if (t.status === 'failed' || t.status === 'rolled_back') b.bad++;
+    else if (t.status === 'success') b.ok++;
+  });
+  const dayMax = Math.max(1, ...days.map((d) => d.ok + d.bad));
+  const tick = (v) => String(Math.round(v));
+  const yTicks = [...new Set([dayMax, Math.round(dayMax / 3), Math.round(dayMax * 2 / 3), 0])].sort((a, b) => b - a);
+  const barsHtml = days.map((d) => {
+    const total = d.ok + d.bad;
+    // 没有记录的那天也留一根 2px 的矮柱：完全空着会让人以为图表没画出来，
+    // 而到底「那天确实没更新」还是「数据没加载」，一根贴地的灰线说得清。
+    // 类名用 blank 而不是 empty —— `.empty` 是全站空状态那套（padding 44px 20px），
+    // 套到柱子上会被内边距撑成一根 88px 高的浅色砖头。
+    if (!total) return '<div class="vcol"><div class="vbar blank" style="height:2px"></div></div>';
+    const h = Math.max(6, Math.round(total / dayMax * 100));
+    const segs = [];
+    if (d.ok) segs.push(`<i class="seg-ok" style="flex:${d.ok}"></i>`);
+    if (d.bad) segs.push(`<i class="seg-bad" style="flex:${d.bad}"></i>`);
+    const today = d.label === '今天' ? ' today' : '';
+    return `<div class="vcol${today}" title="${d.label}：成功 ${d.ok} · 失败 ${d.bad}">
+      <div class="vbar" style="height:${h}%">${segs.join('')}</div></div>`;
+  }).join('');
+  const sumOk = days.reduce((n, d) => n + d.ok, 0);
+  const sumBad = days.reduce((n, d) => n + d.bad, 0);
+
+  // 最近记录：更新历史与通知混排，按时间倒序。只取 6 条 ——
+  // 主页是扫一眼的地方，翻记录该去「记录」页。
+  const events = [];
+  tasks.forEach((t) => {
+    const ok = t.status === 'success';
+    const rolled = t.status === 'rolled_back';
+    const bad = t.status === 'failed' || rolled;
+    const name = t.container_name || t.image_ref || '—';
+    const dur = fmtDuration(t.started_at, t.finished_at);
+    events.push({
+      at: t.created_at,
+      dot: ok ? 'ok' : (bad ? 'bad' : 'info'),
+      title: `${name} ${ok ? '更新完成' : (rolled ? '更新失败，已回滚' : (bad ? '更新失败' : '更新执行中'))}`,
+      sub: [t.image_ref, dur ? '用时 ' + dur : '', t.node_name ? '节点 ' + t.node_name : ''].filter(Boolean).join(' · '),
+      tag: ok ? '成功' : (rolled ? '已回滚' : (bad ? '失败' : '进行中')),
+      cls: ok ? 'ok' : (bad ? 'bad' : ''),
+    });
+  });
+  notifs.forEach((n) => {
+    events.push({
+      at: n.created_at,
+      dot: n.read ? 'info' : 'bad',
+      title: n.title || n.image_ref || '有新版本',
+      sub: notifSub(n),
+      tag: n.read ? '已读' : '待更新',
+      cls: n.read ? '' : 'bad',
+    });
+  });
+  events.sort((a, b) => new Date(b.at) - new Date(a.at));
+  const recent = events.slice(0, 6);
+  const tlHtml = recent.length
+    ? recent.map((e) => `<div class="tl-item">
+        <span class="tl-dot ${e.dot}"></span>
+        <time>${esc(homeTime(e.at))}</time>
+        <div><b>${esc(e.title)}</b>${e.sub ? `<p>${esc(e.sub)}</p>` : ''}</div>
+        <em class="${e.cls}">${esc(e.tag)}</em>
+      </div>`).join('')
+    : '<div class="empty">还没有更新记录。</div>';
+
+  // 分布条：分母用后端给的容器总数，剩下的部分（已忽略等）留成底色，
+  // 这样三段加起来不会假装成 100%。
+  const den = Math.max(1, totalC);
+  const w = (n) => (n / den * 100).toFixed(1) + '%';
+
+  main.innerHTML = `
+    <div class="brief">
+      <div class="brief-date">${esc(dateLine)}</div>
+      <h1>${headline}</h1>
+      ${headlineSub ? `<p class="brief-sub">${esc(headlineSub)}</p>` : ''}
+    </div>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-head">
+          <svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.2v8.6"/><path d="M6.6 8.9L10 12.3l3.4-3.4"/><path d="M3.6 14.4v1.4a1 1 0 0 0 1 1h10.8a1 1 0 0 0 1-1v-1.4"/></svg>
+          <span>待更新</span>
+        </div>
+        <div class="kpi-viz">${ringSVG(totalC ? totalUpd / totalC : 0, 'var(--seal)')}</div>
+        <div class="kpi-body"><div class="kpi-num"><b class="${totalUpd ? 'seal' : ''}">${totalUpd}</b><small>个</small></div></div>
+        <div class="kpi-foot">占 ${totalC} 个容器的 <b>${totalC ? Math.round(totalUpd / totalC * 100) : 0}%</b>${nodeUpd ? ` · 含节点 <b>${nodeUpd}</b>` : ''}</div>
+      </div>
+
+      <div class="kpi">
+        <div class="kpi-head">
+          <svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7z"/><path d="M4 7.5l6 3.5 6-3.5"/></svg>
+          <span>未读通知</span>
+        </div>
+        <div class="kpi-viz">${ringSVG(state.notifications.length ? unread / state.notifications.length : 0, 'var(--seal)')}</div>
+        <div class="kpi-body"><div class="kpi-num"><b class="${unread ? 'seal' : ''}">${unread}</b><small>条</small></div></div>
+        <div class="kpi-foot">${unread ? '有 ' + unread + ' 条新版本提醒没看' : '没有未读提醒'}</div>
+      </div>
+
+      <div class="kpi">
+        <div class="kpi-head">
+          <svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3.8" width="14.4" height="5.2" rx="1"/><rect x="2.8" y="11" width="14.4" height="5.2" rx="1"/><path d="M5.6 6.4h.1M5.6 13.6h.1"/></svg>
+          <span>节点在线</span>
+        </div>
+        <div class="kpi-viz"><div class="nodes-viz" aria-hidden="true">${nodes.length
+          ? nodes.map((n) => `<i class="${n.status === 'online' ? 'on' : 'off'}"></i>`).join('')
+          : '<i class="off"></i>'}</div></div>
+        <div class="kpi-body"><div class="kpi-num"><b>${state.nodesOnline}</b><small>/ ${nodes.length}</small></div></div>
+        <div class="kpi-foot">${nodes.length
+          ? (nodeOffline ? `<b>${nodeOffline}</b> 台失联，到「节点」页看详情` : '全部在线 · 合计 ' + (s.node_containers || 0) + ' 个容器')
+          : '还没有接入远程节点'}</div>
+      </div>
+
+      <div class="kpi">
+        <div class="kpi-head">
+          <svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="5.2" width="15.2" height="9.6" rx="1.4"/><path d="M2.4 10.9h15.2"/><path d="M14.6 13.2h.1"/></svg>
+          <span>镜像占用</span>
+        </div>
+        <div class="kpi-viz">${ringSVG(img.bytes ? img.reclaim / img.bytes : 0, 'var(--ink-2)')}</div>
+        <div class="kpi-body"><div class="kpi-num"><b>${esc(fmtSize(img.bytes))}</b></div></div>
+        <div class="kpi-foot">可清理 <b>${esc(fmtSize(img.reclaim))}</b> · ${img.count} 个</div>
+      </div>
+    </div>
+
+    <div class="blk-h"><h2>待更新</h2><span class="cnt">${totalUpd} · ${machinesWithUpd} 台机器</span></div>
+    <div class="dist">
+      <div class="dist-bar" aria-hidden="true">
+        <i class="latest" style="width:${w(upToDate)}"></i><i class="warn" style="width:${w(localUpd)}"></i><i class="fail" style="width:${w(failC)}"></i>
+      </div>
+      <div class="dist-key">
+        <span><i class="latest"></i>已是最新 <b>${upToDate}</b></span>
+        <span><i class="warn"></i>待更新 <b>${localUpd}</b></span>
+        <span><i class="fail"></i>检测失败 <b>${failC}</b></span>
+        <span class="sum">共 ${totalC} 个容器${s.ignored ? ` · ${s.ignored} 个已忽略` : ''}</span>
+      </div>
+    </div>
+    ${updList.length
+      ? `<div class="ugrid">${updCards}</div>`
+      : (nodeUpd ? '' : '<p class="field-hint" style="margin-top:14px">没有待更新的容器。</p>')}
+    ${moreUpd}
+
+    ${failList.length ? `<div class="blk-h"><h2>检测失败</h2><span class="cnt">${failC}</span></div>
+      <div class="ugrid one">${failCards}</div>` : ''}
+
+    <div class="blk-h"><h2>近 7 天更新</h2><span class="cnt">${sumOk + sumBad} 次 · 成功 ${sumOk} · 失败 ${sumBad}</span></div>
+    <div class="chart">
+      <div class="chart-y">${yTicks.map((t) => `<span>${tick(t)}</span>`).join('')}</div>
+      <div class="chart-plot">
+        <div class="grid-lines" aria-hidden="true">${yTicks.map(() => '<i></i>').join('')}</div>
+        <div class="bars">${barsHtml}</div>
+      </div>
+    </div>
+    <div class="chart-x">${days.map((d) => `<span class="${d.label === '今天' ? 'today' : ''}">${esc(d.label)}</span>`).join('')}</div>
+
+    <div class="blk-h"><h2>最近记录</h2><span class="cnt">${recent.length} 条</span></div>
+    <div class="tl">${tlHtml}</div>
+  `;
+
+  // ---------- 右栏 ----------
+  const maxNodeC = Math.max(1, ...nodes.map((n) => n.container_count || 0));
+
+  const icoChans = ['飞书', 'Telegram', '钉钉', '企业微信'];
+  const chans = s.notify_channels || [];
+  const chChips = icoChans.map((name) => {
+    const c = chans.find((x) => x.name === name);
+    const on = !!c && c.configured && c.enabled && c.online;
+    const configured = !!c && c.configured;
+    const title = !configured ? '未配置' : (!c.enabled ? '已暂停' : (c.online ? '已连接' : '未连接'));
+    return `<div class="c4 ${on ? 'on' : ''}" title="${esc(name + '：' + title)}"><i></i>${esc(name)}</div>`;
+  }).join('');
+
+  // 24 小时热力：每格 2 小时，只标「有没有动作、里面有没有失败」。
+  const slots = new Array(12).fill(0);
+  const markSlot = (ts, bad) => {
+    const t = new Date(ts).getTime();
+    if (!t || isNaN(t)) return;
+    const diff = Date.now() - t;
+    if (diff < 0 || diff >= 24 * 3600e3) return;
+    const idx = 11 - Math.floor(diff / (2 * 3600e3));
+    if (idx < 0 || idx > 11) return;
+    slots[idx] = Math.max(slots[idx], bad ? 2 : 1);
+  };
+  tasks.forEach((t) => markSlot(t.created_at, t.status === 'failed' || t.status === 'rolled_back'));
+  notifs.forEach((n) => markSlot(n.created_at, n.card_state === 'failed' || n.card_state === 'rollback'));
+  const scanCount = slots.filter((v) => v > 0).length;
+
+  const selfSt = state.self || {};
+  side.innerHTML = `
+    <div class="side-h"><h2>节点</h2><span>${nodes.length} 台 · ${state.nodesOnline} 在线</span></div>
+    ${nodes.length ? nodes.map((n) => {
+      const pending = n.status === 'online' && !hasTime(n.last_report_at);
+      const offline = n.status !== 'online';
+      const cnt = n.container_count || 0;
+      const updN = n.update_count || 0;
+      // 两段并排而不是叠加：叠加时绿条已经占满 100%，红条会被 overflow 裁掉，
+      // 页面上就只剩一条绿 —— 明明有 1 项待更新却看不出任何异常。
+      const okW = cnt ? Math.max(2, Math.round((cnt - updN) / maxNodeC * 100)) : 2;
+      const fillW = cnt ? Math.round(updN / maxNodeC * 100) : 0;
+      return `<div class="node-b">
+        <div class="nb-top"><i class="led ${offline ? 'warn' : 'ok'}"></i><b>${esc(n.name || '未命名节点')}</b>
+          <em class="${updN ? 'warn' : ''}">${offline ? '离线' : (pending ? '巡检中' : (updN ? updN + ' 待更新' : '已是最新'))}</em></div>
+        <div class="nb-bar ${offline ? 'lost' : ''}" title="${cnt} 个容器，${updN} 个待更新">
+          <i class="base" style="width:${okW}%"></i>${fillW ? `<i class="fill" style="width:${fillW}%"></i>` : ''}</div>
+        <div class="nb-foot"><span>${cnt} 个容器</span><span>${offline
+          ? (hasTime(n.last_seen_at) ? '数据停在 ' + homeTime(n.last_seen_at) : '从未连上')
+          : '心跳 ' + homeTime(n.last_seen_at)}</span></div>
+      </div>`;
+    }).join('') : '<p class="field-hint">还没有接入远程节点。</p>'}
+
+    <div class="side-h"><h2>近 24 小时</h2><span>${scanCount} 个时段有动作</span></div>
+    <div class="heat" aria-hidden="true">${slots.map((v) => `<i class="${v === 2 ? 't2' : (v === 1 ? 't1' : 't0')}"></i>`).join('')}</div>
+    <div class="heat-axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>
+    <div class="heat-key"><span><i class="t1"></i>有动作</span><span><i class="t2"></i>有失败</span><span><i class="t0"></i>无</span></div>
+    <div class="kv"><span>上次巡检</span><b>${s.last_scan && hasTime(s.last_scan.finished_at) ? esc(homeTime(s.last_scan.finished_at)) : '—'}</b></div>
+    <div class="kv"><span>扫描间隔</span><b>${s.last_scan && s.last_scan.total ? '共 ' + s.last_scan.total + ' 个容器' : '—'}</b></div>
+
+    <div class="side-h"><h2>存储</h2><span>${img.count} 个可清理</span></div>
+    <div class="store">
+      ${ringSVG(img.bytes ? (img.bytes - img.reclaim) / img.bytes : 0, 'var(--seal)', 62)}
+      <div class="store-num"><b>${esc(fmtSize(img.bytes))}</b><small>镜像总占用</small></div>
+    </div>
+    <div class="kv"><span>可清理</span><b>${esc(fmtSize(img.reclaim))}</b></div>
+    <div class="kv"><span>未使用镜像</span><b>${s.unused_images == null ? '—' : s.unused_images} 个</b></div>
+
+    <div class="side-h"><h2>通知渠道</h2><span>${chans.filter((c) => c.configured && c.enabled && c.online).length} / 4 已连接</span></div>
+    <div class="chips4">${chChips}</div>
+
+    <div class="side-h"><h2>版本</h2></div>
+    <div class="kv"><span>当前</span><b>${esc(selfSt.current || 'dev')}</b></div>
+    <div class="kv"><span>已忽略</span><b>${s.ignored || 0} 个容器</b></div>
+    <div class="kv"><span>上次检查</span><b>${esc(homeTime(selfSt.checked_at))}</b></div>
+  `;
+}
+
 
 // 把后端返回的失败原因压成一行，完整内容挂在 title 上。
 // 列表里全是「未知」却看不到原因，是最让人抓瞎的情形。
@@ -388,6 +757,11 @@ function ackIgnored(img) {
 
 /* 容器列表：一条记录对应一个真实容器，「更新」等于按原配置重建它。 */
 function renderContainers() {
+  // 选中项必须先定下来再渲染行：右栏详情的「选中」高亮与它是同一份状态，
+  // 反过来在 renderContainerDetail 里改选中会导致列表与详情各渲染一遍。
+  const sel = ensureSelection();
+  renderContainerDetail();
+
   const kw = state.containerSearch.trim().toLowerCase();
   const rows = state.containers.filter((img) => {
     if (!kw) return true;
@@ -424,7 +798,7 @@ function renderContainers() {
         ? `<div class="cell-main hint-text" title="仓库里 ${esc(img.reference)} 这个 tag 已被重新推送，点「更新」拉到它的最新内容，版本号不变">内容已更新</div>`
         : '<div class="cell-main mono">—</div>');
     return `
-    <div class="row" data-id="${img.id}">
+    <div class="row${sel && sel.id === img.id ? ' sel' : ''}" data-id="${img.id}" data-status="${esc(img.status || '')}">
       <div class="cell grow">
         <div class="cell-main">${esc(img.container_name || '—')}</div>
         <div class="cell-sub">${esc(img.reference)}</div>
@@ -461,6 +835,92 @@ function renderContainers() {
   }).join('');
 
   $('#containers-body').innerHTML = html;
+
+  const meta = $('#containers-meta');
+  if (meta) {
+    const upd = state.containers.filter((c) =>
+      c.status === 'update_available' || c.status === 'new_version_tag').length;
+    meta.textContent = `本机 ${state.containers.length} 个` + (upd ? ` · ${upd} 个待更新` : '');
+  }
+}
+
+// 右栏详情选中的是哪个容器。
+//
+// 刻意不放在渲染里「自动跳到第一个」：每次轮询都会重渲染，选中被重置的话，
+// 用户刚点开的那一行会自己跳走。只有当前选中已经不在列表里（被删了、
+// 或换了容器）才重新选 —— 优先选有更新的，那是用户最可能想看的那一个。
+function ensureSelection() {
+  const list = state.containers || [];
+  let c = list.find((x) => x.id === state.selContainer);
+  if (!c) {
+    c = list.find((x) => x.status === 'update_available' || x.status === 'new_version_tag') || list[0];
+  }
+  state.selContainer = c ? c.id : null;
+  return c;
+}
+
+// 容器页右栏：选中那个容器的完整信息与动作。
+//
+// 这一栏回答的是「它到底是什么、现在什么版本、要不要动」——
+// 列表里一行只有名字和两个版本号，装不下这些。
+function renderContainerDetail() {
+  const box = $('#container-detail');
+  if (!box) return;
+
+  const c = (state.containers || []).find((x) => x.id === state.selContainer);
+  if (!c) {
+    box.innerHTML = `<div class="d-empty">
+      左边还没有可监控的容器。<br>
+      挂载 docker.sock 后点右上角「扫描」，本机容器会自动出现在这里。
+    </div>`;
+    return;
+  }
+
+  const st = STATUS[c.status] || { text: c.status || '未知', cls: 'muted' };
+  const acked = ackIgnored(c);
+  const canUpdate = !!c.container_id &&
+    (c.status === 'update_available' || c.status === 'new_version_tag');
+  const pillCls = (st.cls === 'warn' || st.cls === 'danger') ? 'seal' : (st.cls === 'ok' ? 'ok' : 'muted');
+  const err = c.last_error || '';
+
+  const avail = c.latest_tag
+    ? `<span class="mono">${esc(c.latest_tag)}</span>`
+    : (c.status === 'update_available'
+      ? '<span class="hint-text">内容已更新（同一 tag 被重推）</span>'
+      : '—');
+
+  box.innerHTML = `
+    <div class="d-head">
+      <h2>${esc(c.container_name || '—')}</h2>
+      <div class="ref">${esc(c.reference || '')}</div>
+      <div class="d-tagrow">
+        <span class="pill ${pillCls}">${esc(st.text)}${acked ? ' · 本版本已放行' : ''}</span>
+        <span class="pill">${esc(MODE[c.mode || 'auto'])}</span>
+        ${c.compose_project ? `<span class="pill">${esc(c.compose_project)}</span>` : ''}
+      </div>
+    </div>
+
+    <dl class="dl">
+      <div><dt>当前版本</dt><dd class="mono">${esc(c.local_tag || '—')}</dd></div>
+      <div><dt>可用版本</dt><dd>${avail}</dd></div>
+      <div><dt>容器编号</dt><dd class="mono">${esc(String(c.container_id || '').slice(0, 12) || '—')}</dd></div>
+      <div><dt>镜像占用</dt><dd class="mono">${esc(fmtSize(c.size_bytes))}</dd></div>
+      <div><dt>上次检查</dt><dd>${esc(homeTime(c.last_checked_at))}</dd></div>
+      ${err ? `<div><dt>失败原因</dt><dd class="warn-text">${esc(err)}</dd></div>` : ''}
+    </dl>
+
+    <div class="d-actions">
+      ${canUpdate ? '<button class="btn fill wide" data-detail-act="update">立即更新</button>' : ''}
+      <button class="btn" data-detail-act="ignore">${c.ignored ? '恢复监控' : (acked ? '恢复本版本提醒' : '忽略')}</button>
+      <button class="btn" data-detail-act="remove">移除监控</button>
+    </div>
+
+    <p class="d-note">
+      更新会按原配置重建容器：挂载、端口、网络、环境变量全部保留。
+      新容器健康检查不通过时自动回滚，旧容器在确认成功之后才删除；
+      被换下来的旧镜像按设置页「更新与回滚」里的开关清理。
+    </p>
+  `;
 }
 
 /* 镜像列表：本机真实存在的镜像（含没被任何容器使用的），
@@ -479,6 +939,25 @@ function renderImages() {
       (img.reference || '').toLowerCase().includes(kw) ||
       (img.id || '').toLowerCase().includes(kw);
   });
+
+  // 表头与行的列宽用同一套 .cell.col-* —— 对不上的话「大小」会飘到「TAG」下面。
+  const thead = `<div class="thead">
+    <span class="cell col-pick"></span>
+    <span class="cell grow">镜像</span>
+    <span class="cell col-usage">使用</span>
+    <span class="cell col-tag">TAG</span>
+    <span class="cell col-size">大小</span>
+    <span class="cell col-created">创建时间</span>
+    <span class="cell" style="flex:0 0 64px"></span>
+  </div>`;
+
+  const meta = $('#images-meta');
+  if (meta) {
+    const usage = imageUsage();
+    const unused = state.images.filter((i) => !i.remote_only && !i.in_used).length;
+    meta.textContent = `${state.images.length} 个 · 占用 ${fmtSize(usage.bytes)}` +
+      (unused ? ` · ${unused} 个未被使用` : '');
+  }
 
   if (!rows.length) {
     $('#images-body').innerHTML = `<div class="empty">${state.images.length ? '没有匹配的镜像' : '本机还没有镜像，或服务尚未连上 Docker。'}</div>`;
@@ -533,23 +1012,14 @@ function renderImages() {
         ${err ? `<div class="cell-err" title="${esc(err)}">${esc(shortErr(err))}</div>` : ''}
       </div>
       <div class="cell col-usage">${usage}</div>
-      <div class="cell col-tag">
-        <div class="cell-sub">TAG</div>
-        <div class="cell-main mono">${esc(img.tag || '—')}</div>
-      </div>
-      <div class="cell col-size">
-        <div class="cell-sub">大小</div>
-        <div class="cell-main">${esc(fmtSize(img.size_bytes))}</div>
-      </div>
-      <div class="cell col-created">
-        <div class="cell-sub">创建时间</div>
-        <div class="cell-main">${esc(fmtTime((img.created || 0) * 1000))}</div>
-      </div>
+      <div class="cell col-tag"><div class="cell-main mono">${esc(img.tag || '—')}</div></div>
+      <div class="cell col-size"><div class="cell-main">${esc(fmtSize(img.size_bytes))}</div></div>
+      <div class="cell col-created"><div class="cell-main">${esc(fmtTime((img.created || 0) * 1000))}</div></div>
       <div class="cell actions">${btns.length ? btns.join('') : '<span class="no-action">—</span>'}</div>
     </div>`;
   }).join('');
 
-  $('#images-body').innerHTML = html;
+  $('#images-body').innerHTML = thead + html;
 }
 
 // nodeTag 标出这条记录发生在哪台机器上。
@@ -562,11 +1032,27 @@ function nodeTag(id, name) {
 }
 
 function renderTasks() {
+  const cnt = $('#tasks-count');
+  if (cnt) cnt.textContent = state.tasks.length ? `${state.tasks.length} 条` : '';
+  const meta = $('#records-meta');
+  if (meta) {
+    const running = state.tasks.filter((t) => t.status === 'running' || t.status === 'pending').length;
+    meta.textContent = running ? `${running} 条进行中或排队中` : '';
+  }
+
   if (!state.tasks.length) {
     $('#tasks-body').innerHTML = '<div class="empty">还没有更新记录。</div>';
     return;
   }
-  $('#tasks-body').innerHTML = state.tasks.map((t) => `
+  const thead = `<div class="thead">
+    <span class="cell narrow">#</span>
+    <span class="cell grow">容器</span>
+    <span class="cell col-status">状态</span>
+    <span class="cell col-src">来源</span>
+    <span class="cell col-cost">耗时</span>
+    <span class="cell col-time">时间</span>
+  </div>`;
+  $('#tasks-body').innerHTML = thead + state.tasks.map((t) => `
     <div class="row clickable" data-task="${t.id}">
       <div class="cell narrow mono">#${t.id}</div>
       <div class="cell grow">
@@ -574,18 +1060,9 @@ function renderTasks() {
         <div class="cell-sub">${esc(t.image_ref)}</div>
       </div>
       <div class="cell col-status center">${badge(TASK, t.status)}</div>
-      <div class="cell col-src">
-        <div class="cell-sub">来源</div>
-        <div class="cell-main">${esc(t.triggered_by || '—')}</div>
-      </div>
-      <div class="cell col-cost">
-        <div class="cell-sub">耗时</div>
-        <div class="cell-main">${esc(fmtDuration(t.started_at, t.finished_at) || '—')}</div>
-      </div>
-      <div class="cell col-time">
-        <div class="cell-sub">时间</div>
-        <div class="cell-main">${esc(fmtTime(t.created_at))}</div>
-      </div>
+      <div class="cell col-src"><div class="cell-main">${esc(t.triggered_by || '—')}</div></div>
+      <div class="cell col-cost"><div class="cell-main">${esc(fmtDuration(t.started_at, t.finished_at) || '—')}</div></div>
+      <div class="cell col-time"><div class="cell-main">${esc(fmtTime(t.created_at))}</div></div>
     </div>
   `).join('');
 }
@@ -660,11 +1137,27 @@ function notifSub(n) {
 }
 
 function renderNotifications() {
+  const cnt = $('#notifs-count');
+  if (cnt) {
+    const unread = (state.stats && state.stats.unread) || 0;
+    cnt.textContent = state.notifications.length
+      ? `${state.notifications.length} 条${unread ? ` · ${unread} 未读` : ''}`
+      : '';
+  }
+
   if (!state.notifications.length) {
     $('#notifications-body').innerHTML = '<div class="empty">暂无通知。</div>';
     return;
   }
-  $('#notifications-body').innerHTML = state.notifications.map((n) => `
+  const thead = `<div class="thead">
+    <span class="cell grow">事项</span>
+    <span class="cell col-kind">类型</span>
+    <span class="cell col-tag">版本</span>
+    <span class="cell col-status">状态</span>
+    <span class="cell col-time">时间</span>
+    <span class="cell act-col"></span>
+  </div>`;
+  $('#notifications-body').innerHTML = thead + state.notifications.map((n) => `
     <div class="row notif-row">
       <div class="cell grow">
         <div class="cell-main">${n.read ? '' : '<span class="dot"></span>'}${esc(n.title || n.image_ref)}</div>
@@ -672,12 +1165,8 @@ function renderNotifications() {
         ${notifMembers(n)}
         ${notifDetail(n)}
       </div>
-      <div class="cell col-kind">
-        <div class="cell-sub">类型</div>
-        <div class="cell-main">${esc(KIND[n.kind] || n.kind)}</div>
-      </div>
+      <div class="cell col-kind"><div class="cell-main">${esc(KIND[n.kind] || n.kind)}</div></div>
       <div class="cell col-tag">
-        <div class="cell-sub">版本</div>
         ${n.latest_tag
           ? `<div class="cell-main mono">${esc(n.latest_tag)}</div>`
           : (n.kind === 'new_version'
@@ -685,17 +1174,13 @@ function renderNotifications() {
             : '<div class="cell-main mono">—</div>')}
       </div>
       <div class="cell col-status center">${badge(CARD, n.card_state)}</div>
-      <div class="cell col-time">
-        <div class="cell-sub">时间</div>
-        <div class="cell-main">${esc(fmtTime(n.created_at))}</div>
-      </div>
+      <div class="cell col-time"><div class="cell-main">${esc(fmtTime(n.created_at))}</div></div>
       <div class="cell actions">
         ${notifUpdateBtn(n)}
         ${n.read ? '' : `<button class="btn small ghost" data-read="${n.id}">标为已读</button>`}
         <button class="btn small ghost danger" data-notif-del="${n.id}"
           title="只删这条记录；同一版本若仍可更新，下一轮巡检会再提醒一次">删除</button>
-      </div>
-    </div>
+      </div>    </div>
   `).join('');
 }
 
@@ -775,32 +1260,23 @@ function renderNodes() {
           : (pending && !list.length ? '<div class="empty">正在巡检，结果稍后自动出现。</div>' : nodeContainerRows(list, n, op, batch))}</div>`
       : '';
     return `
-    <div class="node-card">
+    <div class="node-card${n.status === 'online' ? '' : ' off'}">
       <div class="node-head" data-node-toggle="${n.id}">
-        <div class="cell grow">
-          <div class="cell-main">
-            ${esc(n.name || '未命名节点')}
-            <span class="badge ${st.cls}">${st.text}</span>
-          </div>
-          <div class="cell-sub">${esc(meta || '尚未上报信息')}</div>
-          <div class="cell-sub mono">${esc(n.hub_url || '—')}</div>
-          ${upNote}
+        <div class="nh-top">
+          <b class="nh-name">${esc(n.name || '未命名节点')}</b>
+          <span class="badge ${st.cls}">${st.text}</span>
+          <em class="nh-time">${hasTime(n.last_seen_at) ? '心跳 ' + esc(homeTime(n.last_seen_at)) : '从未连上'}</em>
         </div>
-        <div class="cell col-tag">
-          <div class="cell-sub">容器</div>
-          <div class="cell-main">${pending
+        <div class="nh-meta">${esc(meta || '尚未上报信息')}</div>
+        <div class="nh-meta mono">${esc(n.hub_url || '—')}</div>
+        ${upNote}
+        <div class="nh-stats">
+          <span><em>容器</em><b>${pending
             ? '<span class="hint-text" title="已连上，正在跑第一轮巡检">巡检中…</span>'
-            : (n.container_count || 0)}</div>
+            : (n.container_count || 0)}</b></span>
+          <span><em>待更新</em><b class="${!pending && n.update_count ? 'warn' : ''}">${pending ? '—' : (n.update_count || 0)}</b></span>
         </div>
-        <div class="cell col-tag">
-          <div class="cell-sub">待更新</div>
-          <div class="cell-main">${pending ? '—' : (n.update_count ? `<span class="badge warn">${n.update_count}</span>` : '0')}</div>
-        </div>
-        <div class="cell col-time">
-          <div class="cell-sub">最后心跳</div>
-          <div class="cell-main">${hasTime(n.last_seen_at) ? fmtTime(n.last_seen_at) : '—'}</div>
-        </div>
-        <div class="cell actions">
+        <div class="nh-acts">
           ${(upgradable || upgrading) ? `<button class="btn small ${upgrading ? 'ghost' : 'primary'}"
             data-node-upgrade="${n.id}" ${(upgrading || n.status !== 'online') ? 'disabled' : ''}
             title="把这台机器上的 Agent 换成 Hub 这一版，节点会重启一次">${upgrading ? '升级中…' : '升级 Agent'}</button>` : ''}
@@ -886,23 +1362,21 @@ function nodeOneRow(c, node, op) {
   // 源 A（401 要求登录认证）；源 B（403 免费节点当前繁忙）」，后半截才是能照着做的。
   const bad = c.status === 'unknown' || !!c.last_error;
   const shown = bad ? 'check_error' : c.status;
+  // 卡片只有 380~450px 宽，摆不下「当前 / 可用 / 状态 / 按钮」四列 ——
+  // 挤进去的结果是名称列被压成 0 宽、错误原因竖着排成一行一个字。
+  // 所以版本改成一句话写在名字下面，按钮独占右侧一列。
+  const ver = c.latest_tag
+    ? `<span class="was">${esc(c.local_tag || '—')}</span><span class="arrow">→</span><span class="now">${esc(c.latest_tag)}</span>`
+    : (c.status === 'update_available' ? '<span class="hint-text">内容已更新（同一 tag 被重推）</span>' : '');
   return `
-    <div class="row">
-      <div class="cell grow">
-        <div class="cell-main">${esc(c.container_name || '—')}</div>
-        <div class="cell-sub">${esc(c.image_ref)}</div>
+    <div class="nrow">
+      <div class="nrow-body">
+        <div class="nrow-head"><b>${esc(c.container_name || '—')}</b>${badge(STATUS, shown)}</div>
+        <div class="nrow-ref mono">${esc(c.image_ref)}</div>
+        ${ver ? `<div class="nrow-ver">${ver}</div>` : ''}
         ${c.last_error ? `<div class="cell-err wrap" title="${esc(c.last_error)}">${esc(shortErr(c.last_error, 110))}</div>` : ''}
       </div>
-      <div class="cell col-tag">
-        <div class="cell-sub">当前</div>
-        <div class="cell-main mono">${esc(c.local_tag || '—')}</div>
-      </div>
-      <div class="cell col-tag">
-        <div class="cell-sub">可用</div>
-        <div class="cell-main mono">${esc(c.latest_tag || (c.status === 'update_available' ? '内容已更新' : '—'))}</div>
-      </div>
-      <div class="cell col-mode">${badge(STATUS, shown)}</div>
-      <div class="cell actions">${nodeUpdateButton(c, node, op)}</div>
+      <div class="nrow-act">${nodeUpdateButton(c, node, op)}</div>
     </div>`;
 }
 
@@ -1025,22 +1499,18 @@ function nodeProjectRow(g, node, op, batch) {
   }
 
   return `
-    <div class="row">
-      <div class="cell grow">
-        <div class="cell-main">${esc(g.project)}<span class="node-proj-count">${members.length} 个容器</span></div>
-        <div class="cell-sub">${members.map((m) => esc(m.container_name)).join(' · ')}</div>
+    <div class="nrow">
+      <div class="nrow-body">
+        <div class="nrow-head"><b>${esc(g.project)}</b><span class="node-proj-count">${members.length} 个容器</span>${badge(STATUS, status)}</div>
+        <div class="nrow-ref">${members.map((m) => esc(shortContainerName(m.container_name, g.project))).join(' · ')}</div>
+        <div class="nrow-ver">
+          <span class="was"${tagCell.title ? ` title="${esc(tagCell.title)}"` : ''}>${esc(tagCell.text)}</span>
+          ${pending.length ? '<span class="arrow">→</span>' : ''}
+          <span class="now">${esc(avail)}</span>
+        </div>
         ${failLine}${errLine}
       </div>
-      <div class="cell col-tag tag-wide">
-        <div class="cell-sub">当前</div>
-        <div class="cell-main mono${tagCell.title ? ' tag-mixed' : ''}"${tagCell.title ? ` title="${esc(tagCell.title)}"` : ''}>${esc(tagCell.text)}</div>
-      </div>
-      <div class="cell col-tag tag-wide">
-        <div class="cell-sub">可用</div>
-        <div class="cell-main mono">${esc(avail)}</div>
-      </div>
-      <div class="cell col-mode">${badge(STATUS, status)}</div>
-      <div class="cell actions">${btn}</div>
+      <div class="nrow-act">${btn}</div>
     </div>`;
 }
 
@@ -2094,18 +2564,37 @@ function renderSettings() {
   }[ch](s);
 
   $('#settings-form').innerHTML = `
-    <div class="field">
-      <label for="scan_interval">扫描间隔（秒，0 表示关闭定时扫描）</label>
-      <input id="scan_interval" name="scan_interval" type="number" min="0" value="${s.scan_interval}">
-      <p class="field-hint">最小 30 秒。修改后无需重启即可生效。</p>
-    </div>
-    <div class="field">
-      <label for="health_check_wait">更新后健康检查观察窗口（秒）</label>
-      <input id="health_check_wait" name="health_check_wait" type="number" min="0" max="600" value="${s.health_check_wait}">
-      <p class="field-hint">新容器启动后至少等这么久。容器自带 HEALTHCHECK 时，会按它的探测间隔与重试次数自动延长（不短于 120 秒）；到期仍在启动的按「已启动、未确认」处理，不回滚。中途出现连续探测失败也继续观察，到期仍未恢复才回滚。</p>
-    </div>
+    <section class="sec" id="s-scan">
+      <h2>扫描与检测</h2>
+      <p class="lead">多久看一次仓库、怎么连镜像仓库。改完保存即生效，不用重启。</p>
+      <div class="field">
+        <label for="scan_interval">扫描间隔（秒，0 表示关闭定时扫描）</label>
+        <input id="scan_interval" name="scan_interval" type="number" min="0" value="${s.scan_interval}">
+        <p class="field-hint">最小 30 秒。修改后无需重启即可生效。</p>
+      </div>
+      <div class="field">
+        <label for="registry_mirror">镜像加速地址（可填多个）</label>
+        <input id="registry_mirror" name="registry_mirror" type="text" value="${esc(s.registry_mirror)}"
+               placeholder="例如 docker.1ms.run, docker.1panel.live">
+        <p class="field-hint">
+          国内直连 Docker Hub 大多不通，表现为镜像列表里一片「未知」。多个地址用逗号分隔，
+          按顺序回退，全部失败才走直连。仅作用于 <b>Docker Hub</b>；ghcr.io / quay.io /
+          私有仓库仍直连，不会被带偏。留空则先沿用 Docker 守护进程已配的加速器，
+          仍为空时使用内置默认（<code>docker.1ms.run</code> / <code>docker.1panel.live</code>）。
+        </p>
+      </div>
+      <div class="field">
+        <button type="button" id="btn-test-registry" class="btn tiny">检测注册表连通性</button>
+        <p class="field-hint">
+          本服务查 digest 是自己发请求，不会自动继承守护进程的 <code>registry-mirrors</code>，
+          所以这里配一次就够，不用去改 <code>daemon.json</code>。
+        </p>
+        <div id="registry-test-result" class="registry-test" hidden></div>
+      </div>
+    </section>
 
-    <h3 class="form-section">通知渠道</h3>
+    <section class="sec" id="s-notify">
+    <h2>通知渠道</h2>
     <p class="field-hint">发现新版本时把提醒推到哪里。<b>开着开关、凭据齐全的渠道都会收到</b>；关掉某个渠道只是不再推新提醒，配置一项都不会丢。右栏是当前所选渠道的完整配置流程 —— 选谁只决定改哪份配置。</p>
     <div class="channel-picker">${channelChipsHtml(ch)}</div>
     ${channelSwitchHtml(ch, chName)}
@@ -2120,32 +2609,90 @@ function renderSettings() {
       <div id="notify-callback-state" class="callback-state" hidden></div>
     </div>
 
-    <h3 class="form-section">注册表加速</h3>
-    <p class="field-hint">
-      国内直连 Docker Hub 大多不通，这会表现为镜像列表里一片「未知」。
-      填上加速地址即可解决；本服务查 digest 是自己发请求，不会自动继承
-      Docker 守护进程的 <code>registry-mirrors</code>，所以这里需要单独配一次。
-    </p>
-    <div class="field">
-      <label for="registry_mirror">镜像加速地址（可填多个）</label>
-      <input id="registry_mirror" name="registry_mirror" type="text" value="${esc(s.registry_mirror)}"
-             placeholder="例如 docker.1ms.run, docker.1panel.live">
+    <div id="settings-guide" class="settings-guide"></div>
+    </section>
+
+    <section class="sec" id="s-update">
+      <h2>更新与回滚</h2>
+      <p class="lead">重建容器时怎么判断新容器起来了、起不来怎么办、换下来的旧东西留不留。</p>
+
+      <div class="field">
+        <label for="health_check_wait">健康检查观察窗口（秒）</label>
+        <input id="health_check_wait" name="health_check_wait" type="number" min="0" max="600" value="${s.health_check_wait}">
+        <p class="field-hint">
+          新容器启动后至少等这么久。容器自带 HEALTHCHECK 时按它自己的探测间隔与重试次数自动延长
+          （不短于 120 秒）；到期仍在启动的按「已启动、未确认」处理，不回滚。
+          中途出现连续探测失败也继续观察，到期仍未恢复才回滚。
+        </p>
+      </div>
+
+      <div class="checks">
+        <label class="check"><input type="checkbox" id="rollback_on_failure" ${s.rollback_on_failure ? 'checked' : ''}> 新容器健康检查不通过时自动回滚</label>
+        <label class="check"><input type="checkbox" id="keep_old_container" ${s.keep_old_container ? 'checked' : ''}> 更新成功后保留旧容器（便于手动回退）</label>
+        <label class="check"><input type="checkbox" id="prune_old_image" ${s.prune_old_image !== false ? 'checked' : ''}> 更新成功后删除被替换下来的旧镜像</label>
+      </div>
       <p class="field-hint">
-        多个地址用逗号分隔，按顺序回退，全部失败才走直连。仅作用于 <b>Docker Hub</b>；
-        ghcr.io / quay.io / 私有仓库仍直连，不会被带偏。留空则先沿用 Docker 守护进程已配的加速器，
-        仍为空时使用内置默认（<code>docker.1ms.run</code> / <code>docker.1panel.live</code>）。
+        删旧镜像只在<b>这一轮更新确认成功</b>之后做，而且要求全机器再没有任何容器
+        （含已停止的）引用它 —— 所以「保留旧容器」时自然就不会删。
+        删除失败只记一行日志，不影响这次更新的结论，之后也可以到「镜像」页手动清理。
+        远端节点上的更新同样按这个开关走。
+      </p>
+
+      <div class="checks" style="margin-top:14px">
+        <label class="check"><input type="checkbox" id="registry_insecure" ${s.registry_insecure ? 'checked' : ''}> 允许 http 明文注册表（本地地址自动走 http，无需勾选）</label>
+      </div>
+      <p class="field-hint">更新动作始终由人确认：提醒消息里点「立即更新」，或在此页「容器」标签点「更新」。
+        环境变量 <code>AUTO_UPDATE=true</code> 可改为发现即更新，该开关不在本页展示，保存设置不会改动它。</p>
+    </section>
+
+    <section class="sec" id="s-nodes">
+    <h2>远程节点</h2>
+    <p class="lead">主控统一监控多台机器，提醒汇到一起。节点上的更新也照这里的开关执行。</p>
+    <label class="check">
+      <input type="checkbox" id="agent_auto_upgrade" ${s.agent_auto_upgrade ? 'checked' : ''}>
+      节点 Agent 自动跟随 Hub 升级
+    </label>
+    <p class="field-hint">
+      开着的话，Hub 升级后节点连上来时若版本落后，会自动把自己换成同一版：
+      停一次容器、按原配置重建，约 10 秒回到线上。关掉就只能在这一页手动点「升级 Agent」。
+      两版之前装的 Agent 不认识升级指令，需要在目标机上重跑一次安装命令；升上来之后就不用了。
+    </p>
+
+    <label class="check">
+      <input type="checkbox" id="node_mirror_follow" ${s.node_mirror_follow ? 'checked' : ''}>
+      把上面的镜像加速地址下发给所有节点
+    </label>
+    <p class="field-hint">
+      节点的检测由 Agent 自己发请求，不经过 Docker 守护进程，所以它用不上那台机器
+      <code>daemon.json</code> 里的加速器 —— 表现就是宿主机拉得动镜像、节点页却整列「检测异常」。
+      开着（默认）之后，保存就会推给在线节点，下一次巡检改用新的源；这一格留空则让节点
+      回到它自己的配置。节点要升到 1.12.0 才认这条指令，没升级的会静默跳过。
+    </p>
+
+    <label class="check">
+      <input type="checkbox" id="node_offline_alert" ${s.node_offline_alert ? 'checked' : ''}>
+      节点失联时推送一条消息
+    </label>
+    <div class="field">
+      <label for="node_offline_after">失联多久后推送（分钟）</label>
+      <input id="node_offline_after" name="node_offline_after" type="number" min="2" max="1440"
+             value="${esc(String(s.node_offline_after || 10))}">
+      <p class="field-hint">
+        判定分两层：连接断开 90 秒（三次心跳没回应）就在页面上标离线；超过这里填的时间
+        才推消息。默认 10 分钟，短于 2 分钟按 2 分钟算 —— 节点自动升级要重建一次容器，
+        那几十秒的断线是计划内的。同一次失联只推一条，节点回来时会补一条「已恢复」。
+        全部节点同时失联只推一条汇总，因为那多半是本机网络的问题。
       </p>
     </div>
-    <div class="field">
-      <button type="button" id="btn-test-registry" class="btn ghost">检测注册表连通性</button>
-      <div id="registry-test-result" class="registry-test" hidden></div>
-    </div>
 
-    <h3 class="form-section">访问控制</h3>
-    <p class="field-hint">
-      默认<b>不启用登录</b>，打开页面即可使用。本应用能重建任意容器（等同于系统最高权限），
-      如果端口会暴露到内网之外，建议在这里设一个访问密码。
-    </p>
+    </section>
+
+    <section class="sec" id="s-security">
+      <h2>访问与凭据</h2>
+      <p class="field-hint">
+        默认<b>不启用登录</b>，打开页面即可使用。本应用能重建任意容器（等同于系统最高权限），
+        如果端口会暴露到内网之外，建议在这里设一个访问密码。
+      </p>
     <div class="field">
       <label for="admin_user">登录用户名</label>
       <input id="admin_user" name="admin_user" type="text" value="${esc(s.admin_user)}" placeholder="admin">
@@ -2187,54 +2734,11 @@ function renderSettings() {
       </p>
     </div>
 
-    <h3 class="form-section">更新策略</h3>
-    <div class="checks">
-      <label class="check"><input type="checkbox" id="rollback_on_failure" ${s.rollback_on_failure ? 'checked' : ''}> 更新失败时自动回滚到原容器</label>
-      <label class="check"><input type="checkbox" id="keep_old_container" ${s.keep_old_container ? 'checked' : ''}> 更新成功后保留旧容器（便于手动回退）</label>
-      <label class="check"><input type="checkbox" id="registry_insecure" ${s.registry_insecure ? 'checked' : ''}> 允许 http 明文注册表（本地地址自动走 http，无需勾选）</label>
-    </div>
-    <p class="field-hint">更新动作始终由人确认：提醒消息里点「立即更新」，或在此页「容器」标签点「更新」。
-      环境变量 <code>AUTO_UPDATE=true</code> 可改为发现即更新，该开关不在本页展示，保存设置不会改动它。</p>
+    </section>
 
-    <h3 class="form-section">远程节点</h3>
-    <label class="check">
-      <input type="checkbox" id="agent_auto_upgrade" ${s.agent_auto_upgrade ? 'checked' : ''}>
-      节点 Agent 自动跟随 Hub 升级
-    </label>
-    <p class="field-hint">
-      开着的话，Hub 升级后节点连上来时若版本落后，会自动把自己换成同一版：
-      停一次容器、按原配置重建，约 10 秒回到线上。关掉就只能在这一页手动点「升级 Agent」。
-      两版之前装的 Agent 不认识升级指令，需要在目标机上重跑一次安装命令；升上来之后就不用了。
-    </p>
-
-    <label class="check">
-      <input type="checkbox" id="node_mirror_follow" ${s.node_mirror_follow ? 'checked' : ''}>
-      把上面的镜像加速地址下发给所有节点
-    </label>
-    <p class="field-hint">
-      节点的检测由 Agent 自己发请求，不经过 Docker 守护进程，所以它用不上那台机器
-      <code>daemon.json</code> 里的加速器 —— 表现就是宿主机拉得动镜像、节点页却整列「检测异常」。
-      开着（默认）之后，保存就会推给在线节点，下一次巡检改用新的源；这一格留空则让节点
-      回到它自己的配置。节点要升到 1.12.0 才认这条指令，没升级的会静默跳过。
-    </p>
-
-    <label class="check">
-      <input type="checkbox" id="node_offline_alert" ${s.node_offline_alert ? 'checked' : ''}>
-      节点失联时推送一条消息
-    </label>
-    <div class="field">
-      <label for="node_offline_after">失联多久后推送（分钟）</label>
-      <input id="node_offline_after" name="node_offline_after" type="number" min="2" max="1440"
-             value="${esc(String(s.node_offline_after || 10))}">
-      <p class="field-hint">
-        判定分两层：连接断开 90 秒（三次心跳没回应）就在页面上标离线；超过这里填的时间
-        才推消息。默认 10 分钟，短于 2 分钟按 2 分钟算 —— 节点自动升级要重建一次容器，
-        那几十秒的断线是计划内的。同一次失联只推一条，节点回来时会补一条「已恢复」。
-        全部节点同时失联只推一条汇总，因为那多半是本机网络的问题。
-      </p>
-    </div>
-
-    <h3 class="form-section">关于</h3>
+    <section class="sec" id="s-about">
+    <h2>关于</h2>
+    <p class="lead">只检查有没有新版本，不会自动升级 —— 升级动作交给应用中心和 compose。</p>
     <div class="about">
       <div class="about-main">
         <div class="about-title">AutoDocker <b>${esc(selfSt.current || 'dev')}</b></div>
@@ -2276,8 +2780,11 @@ function renderSettings() {
       </div>
     </div>
 
-    <div class="form-actions">
-      <button type="submit" class="btn primary">保存设置</button>
+    </section>
+
+    <div class="savefoot">
+      <button type="submit" class="btn fill">保存设置</button>
+      <span class="hint">保存后立即生效，无需重启</span>
     </div>
   `;
 
@@ -2335,9 +2842,13 @@ function refreshAbout() {
 }
 
 function renderSelfCheckPill() {
+  const st = state.self || {};
+  // 顶栏品牌后面那串版本号跟着自检结果走：这是用户唯一能确认「我装的是哪一版」的地方。
+  const ver = $('#brand-version');
+  if (ver) ver.textContent = st.current || '';
+
   const el = $('#selfcheck-pill');
   if (!el) return;
-  const st = state.self || {};
   // 没新版本就彻底不占位 —— 顶栏已经够挤了
   el.hidden = !st.has_update;
   if (!st.has_update) return;
@@ -2825,6 +3336,8 @@ function settingsPayload() {
     admin_password: $('#admin_password').value || '',
     rollback_on_failure: $('#rollback_on_failure').checked,
     keep_old_container: $('#keep_old_container').checked,
+    // 这一格页面上一定有；取不到值时按开启回传，跟后端默认保持一致。
+    prune_old_image: $('#prune_old_image') ? $('#prune_old_image').checked : true,
     registry_insecure: $('#registry_insecure').checked,
     // 这两个开关页面上没有，原样回传即可。
     // 早先这里硬编码成 false/true，会把用户通过环境变量开的自动更新悄悄关掉。
@@ -3454,15 +3967,19 @@ async function testRegistry() {
   }
 }
 
-const TABS = ['containers', 'nodes', 'images', 'tasks', 'notifications', 'settings'];
+const TABS = ['home', 'containers', 'images', 'nodes', 'history', 'notifications', 'settings'];
 
-// 标签页写进 hash，刷新后还能停在原来那一页
+// 标签页写进 hash，刷新后还能停在原来那一页。默认回主页 ——
+// 打开就落在「容器」列表上，等于每次都要自己先看一眼清单才知道今天要不要动手。
 function initialTab() {
   const h = (location.hash || '').replace(/^#/, '');
-  return TABS.includes(h) ? h : 'containers';
+  // 老 hash 里的 records 已经拆成 history / notifications，刷新后归到 history。
+  if (h === 'records') return 'history';
+  return TABS.includes(h) ? h : 'home';
 }
 
 function switchTab(name) {
+  if (!TABS.includes(name)) name = 'home';
   state.tab = name;
   document.querySelectorAll('.tab').forEach((el) => {
     el.classList.toggle('active', el.dataset.tab === name);
@@ -3471,14 +3988,23 @@ function switchTab(name) {
     el.classList.toggle('active', el.id === 'panel-' + name);
   });
   try {
-    const want = name === 'containers' ? location.pathname : '#' + name;
+    const want = name === 'home' ? location.pathname : '#' + name;
     const cur = location.hash || location.pathname;
     if (cur !== want) history.replaceState(null, '', want);
   } catch (_) { /* 某些内嵌浏览器禁用 history，忽略即可 */ }
 
+  // 切页时补一次当前页的渲染：这些函数读的都是内存里的 state，
+  // 不重建 DOM 的话，切回来看到的还是切走那一刻的画面。
+  if (name === 'home') renderHome();
+  if (name === 'containers') renderContainers();
+  if (name === 'history') renderTasks();
+  if (name === 'notifications') renderNotifications();
+
   // 切到节点页时补刷一次：节点在别的机器上装好后，用户的第一反应是切过来看，
   // 这里不该让他等定时轮询。静默刷，不弹提示。
   if (name === 'nodes') refreshNodes({ quiet: true });
+
+  window.scrollTo(0, 0);
 }
 
 /* ---------- 事件绑定 ---------- */
@@ -3486,6 +4012,17 @@ function switchTab(name) {
 document.addEventListener('click', async (ev) => {
   const tab = ev.target.closest('.tab');
   if (tab) { switchTab(tab.dataset.tab); return; }
+
+  // 设置页左侧目录：只滚到对应的分组，不写进 location.hash ——
+  // hash 已经被用来记「当前在哪一页」了，混着用会让刷新跳到奇怪的位置。
+  const docNav = ev.target.closest('.doc-nav a');
+  if (docNav) {
+    ev.preventDefault();
+    const target = document.querySelector(docNav.getAttribute('href'));
+    if (target) target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    document.querySelectorAll('.doc-nav a').forEach((a) => a.classList.toggle('on', a === docNav));
+    return;
+  }
 
   if (ev.target.closest('[data-close]')) {
     $('#drawer').hidden = true;
@@ -3538,6 +4075,31 @@ document.addEventListener('click', async (ev) => {
   const nToggle = ev.target.closest('[data-node-toggle]');
   if (nToggle && !ev.target.closest('button')) {
     toggleNode(Number(nToggle.dataset.nodeToggle));
+    return;
+  }
+
+  // 容器页：点整行即选中，右栏跟着换。
+  // 按钮与下拉自己处理，不抢它们的点击 —— 否则点「更新」会连带切换选中项。
+  const cRow = ev.target.closest('#containers-body .row');
+  if (cRow && !ev.target.closest('button') && !ev.target.closest('select')) {
+    const id = Number(cRow.dataset.id);
+    if (state.selContainer !== id) {
+      state.selContainer = id;
+      renderContainers();
+    }
+    return;
+  }
+
+  // 右栏详情里的三个动作。它们不在 .row 里，取不到行上的 data-id，
+  // 所以按当前选中项去 state 里找人。
+  const dAct = ev.target.closest('[data-detail-act]');
+  if (dAct) {
+    const c = (state.containers || []).find((x) => x.id === state.selContainer);
+    if (!c) return;
+    const act = dAct.dataset.detailAct;
+    if (act === 'update') triggerUpdate(c.id);
+    if (act === 'ignore') toggleIgnore(c);
+    if (act === 'remove') removeMonitorItem(c.id);
     return;
   }
 
@@ -3722,6 +4284,22 @@ document.addEventListener('change', (ev) => {
 document.addEventListener('submit', (ev) => {
   if (ev.target.id === 'settings-form') saveSettings(ev);
 });
+
+// 设置页左侧目录跟着滚动走：读到哪一段就高亮哪一条。
+// 阈值取 120px —— 顶栏 48px + 一点余量，段落标题刚滚到顶栏下方时就算「读到这里了」。
+function syncSettingsNav() {
+  const panel = $('#panel-settings');
+  if (!panel || !panel.classList.contains('active')) return;
+  const links = Array.from(document.querySelectorAll('.doc-nav a'));
+  if (!links.length) return;
+  let cur = links[0];
+  links.forEach((a) => {
+    const t = document.querySelector(a.getAttribute('href'));
+    if (t && t.getBoundingClientRect().top <= 120) cur = a;
+  });
+  links.forEach((a) => a.classList.toggle('on', a === cur));
+}
+window.addEventListener('scroll', syncSettingsNav, { passive: true });
 
 /* ---------- 启动 ---------- */
 

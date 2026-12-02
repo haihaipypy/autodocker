@@ -235,6 +235,13 @@ type Cmd struct {
 	// 后者是用户真的把加速地址删光了。混为一谈会让节点悄悄回退到内置默认源，
 	// 而页面上明明显示「已清空」。
 	Mirrors *[]string `json:"mirrors,omitempty"`
+
+	// update 用：这一轮更新成功后要不要删掉被替换下来的旧镜像。
+	//
+	// 开关在 Hub 的设置页，而重建是在 Agent 上执行的 —— 不随指令带下去，
+	// 用户在 Hub 关掉之后节点仍会照删，那个开关就成了摆设。
+	// nil 表示老 Hub 没发（按节点自己的默认走），与「显式关闭」必须分开。
+	PruneImage *bool `json:"prune_image,omitempty"`
 }
 
 // Event 一次耗时操作的中间状态。

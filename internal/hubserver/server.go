@@ -73,6 +73,12 @@ type Config struct {
 	// 为 nil 表示不报警。
 	OfflineAlert func() (bool, time.Duration)
 
+	// PruneImage 返回「重建成功后要不要删掉被替换的旧镜像」。
+	//
+	// 开关在 Hub 的设置页，重建却在 Agent 上执行 —— 每次下发指令时现读，
+	// 才能让用户改完立刻对下一轮更新生效。为 nil 表示不下发，节点按自己的配置走。
+	PruneImage func() bool
+
 	// PushText 推一条纯文本消息，不带按钮、不进通知表。
 	//
 	// 节点失联没有「哪个容器要更新」这回事，硬塞进 Notification 只会让
@@ -293,10 +299,18 @@ func (s *Server) UpdateContainer(nodeID int64, containerID, containerName string
 	if err != nil {
 		return "", nil, errors.New("Hub 上没有这个容器的记录：可能刚被重建、快照还没更新，先到节点页刷新，等巡检回来再试")
 	}
+	// 删旧镜像的开关随指令下去：重建在 Agent 上跑，读不到 Hub 的设置页。
+	// 回调为 nil 时不带这个字段，节点按自己那份配置决定。
+	var prune *bool
+	if s.cfg.PruneImage != nil {
+		on := s.cfg.PruneImage()
+		prune = &on
+	}
 	msg, err := s.SendWait(nodeID, hubproto.ActionUpdate, hubproto.Cmd{
 		ContainerID:   c.ContainerID,
 		ContainerName: c.ContainerName,
 		ImageRef:      c.ImageRef,
+		PruneImage:    prune,
 	}, 8*time.Second)
 	if err != nil {
 		return "", c, s.explainBusy(nodeID, err)

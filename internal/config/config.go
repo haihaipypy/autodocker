@@ -80,6 +80,7 @@ type Config struct {
 	SelfContainer     string // 自身容器名，禁止自更新
 	SelfContainerID   string // 自身容器 ID（容器内 hostname 即短 ID）
 	KeepOldContainer  bool   // 更新成功后是否保留旧容器（默认 false 删除）
+	PruneOldImage     bool   // 更新成功后是否删除被替换下来的旧镜像（默认 true）
 
 	// 认证
 	AdminUser     string
@@ -134,6 +135,7 @@ func Load() (*Config, error) {
 		SelfContainer:           envStr("SELF_CONTAINER", "autodocker"),
 		SelfContainerID:         selfContainerID(),
 		KeepOldContainer:        envBool("KEEP_OLD_CONTAINER", false),
+		PruneOldImage:           envBool("PRUNE_OLD_IMAGE", true),
 		AdminUser:               envStr("ADMIN_USER", ""),
 		AdminPassword:           envStr("ADMIN_PASSWORD", ""),
 		PublicBaseURL:           strings.TrimRight(envStr("PUBLIC_BASE_URL", ""), "/"),

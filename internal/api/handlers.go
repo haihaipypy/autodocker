@@ -522,11 +522,7 @@ func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request) {
 	}
 	key := ref.String()
 
-	if s.up.Busy() {
-		writeErr(w, http.StatusConflict, "已有更新任务正在执行，请稍后重试")
-		return
-	}
-
+	// 不再「忙就拒绝」：拉取会排队，等上一个更新结束后自动续跑。
 	taskID, err := s.st.CreateTask(&model.Task{
 		ImageRef:      key,
 		ContainerName: key,
@@ -1391,6 +1387,14 @@ func (s *Server) LoadSettings() model.Settings {
 		out.NodeOfflineAfter = minOfflineAfterMin
 	}
 
+	// 「升级后清理旧镜像」同样默认开：它和「更新成功后删除旧容器」是同一层级的
+	// 收尾动作，而删镜像的安全判定做在那一步里（确认成功 + 没有任何容器引用才删）。
+	// 老库没有这个字段，当成关闭就等于用户升级后这个功能莫名不存在。
+	if out.PruneOldImage == nil {
+		on := true
+		out.PruneOldImage = &on
+	}
+
 	return out
 }
 
@@ -1400,6 +1404,15 @@ func (s *Server) LoadSettings() model.Settings {
 // （含飞书凭据、登录口令）传出去。
 func (s *Server) AgentAutoUpgrade() bool {
 	v := s.LoadSettings().AgentAutoUpgrade
+	return v == nil || *v
+}
+
+// PruneOldImage 重建成功后是否删掉被替换下来的旧镜像。
+//
+// 同样单独开一个：Hub 下发远端更新指令时要把它带下去（重建在 Agent 上执行），
+// 而那边不该看到设置页里的任何凭据。默认开，与 LoadSettings 的兜底一致。
+func (s *Server) PruneOldImage() bool {
+	v := s.LoadSettings().PruneOldImage
 	return v == nil || *v
 }
 
@@ -1486,6 +1499,7 @@ func (s *Server) ApplySettings(in model.Settings) {
 		HealthCheckWait:   time.Duration(in.HealthCheckWait) * time.Second,
 		RollbackOnFailure: in.RollbackOnFailure,
 		KeepOldContainer:  in.KeepOldContainer,
+		PruneOldImage:     in.PruneOldImage == nil || *in.PruneOldImage,
 		SelfContainer:     s.cfg.SelfContainer,
 		SelfContainerID:   s.cfg.SelfContainerID,
 	})

@@ -8,15 +8,15 @@
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="stylesheet" href="/style.css">
 <script>
-/* 主题必须在样式表生效之前定下来，否则深色主题下会先闪一下白底再变黑。
+/* 主题必须在样式表生效之前定下来，否则深色下会先闪一下白底再变黑。
    这段内联脚本刻意放在 <link> 之后、<body> 之前 —— 同步执行、零等待。
-   默认深色；只有用户手动切过浅色才读 localStorage。 */
+   优先级：用户手动选过 > 系统偏好 > 浅色（纸面）。 */
 (function () {
-  var t = 'dark';
-  try {
-    var saved = localStorage.getItem('autodocker.theme');
-    t = saved === 'light' ? 'light' : 'dark';
-  } catch (e) { /* 隐私模式下 localStorage 可能不可用，用默认值 */ }
+  var t = '';
+  try { t = localStorage.getItem('autodocker.theme') || ''; } catch (e) { /* 隐私模式下写不了 */ }
+  if (t !== 'light' && t !== 'dark') {
+    t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  }
   document.documentElement.setAttribute('data-theme', t);
 })();
 </script>
@@ -37,149 +37,164 @@
       <input id="login-pass" class="input" type="password" autocomplete="current-password">
     </label>
     <p id="login-error" class="login-error" hidden></p>
-    <button class="btn primary login-btn" type="submit">登录</button>
+    <button class="btn fill login-btn" type="submit">登录</button>
   </form>
-  <button id="btn-theme-login" class="btn ghost icon-btn login-theme" type="button"
-          title="切换浅色主题" aria-label="切换浅色主题">
-    <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-      <path fill="currentColor" d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>
-    </svg>
-    <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-      <circle cx="12" cy="12" r="4.2" fill="currentColor"/>
-      <g stroke="currentColor" stroke-width="2" stroke-linecap="round">
-        <path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6"/>
-        <path d="M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l-1.8 1.8"/>
-      </g>
-    </svg>
+  <button id="btn-theme-login" class="btn icon login-theme" type="button"
+          title="切换深色模式" aria-label="切换深色模式">
+    <svg class="i-sun" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.2v1.6M8 13.2v1.6M1.2 8h1.6M13.2 8h1.6M3.2 3.2l1.1 1.1M11.7 11.7l1.1 1.1M12.8 3.2l-1.1 1.1M4.3 11.7l-1.1 1.1"/></svg>
+    <svg class="i-moon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M13.2 9.6A5.6 5.6 0 016.4 2.8 5.6 5.6 0 1013.2 9.6z"/></svg>
   </button>
 </div>
 
-<header class="topbar">
-  <div class="brand">
-    <span class="logo">◆</span>
-    <div class="brand-text">
-      <h1>AutoDocker</h1>
-      <p>Docker 镜像更新监测 · 飞书确认 · 自动重建</p>
-    </div>
-  </div>
-  <div class="topbar-actions">
-    <span id="global-status" class="pill idle">加载中</span>
-    <button id="selfcheck-pill" class="pill update" type="button" hidden>有新版本</button>
-    <button id="btn-scan" class="btn primary">立即扫描</button>
-    <button id="btn-force" class="btn ghost" title="忽略去重，重新广播全部差异">强制扫描</button>
-    <button id="btn-theme" class="btn ghost icon-btn" type="button"
-            title="切换浅色主题" aria-label="切换浅色主题">
-      <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-        <path fill="currentColor" d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>
-      </svg>
-      <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-        <circle cx="12" cy="12" r="4.2" fill="currentColor"/>
-        <g stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <path d="M12 2.6v2.6M12 18.8v2.6M2.6 12h2.6M18.8 12h2.6"/>
-          <path d="M5.4 5.4l1.8 1.8M16.8 16.8l1.8 1.8M18.6 5.4l-1.8 1.8M7.2 16.8l-1.8 1.8"/>
-        </g>
-      </svg>
+<header class="top">
+  <div class="brand">AutoDocker <em id="brand-version"></em></div>
+  <nav class="tabs">
+    <button class="tab" data-tab="home">主页</button>
+    <button class="tab" data-tab="containers">容器 <span class="n" id="tab-count-containers"></span></button>
+    <button class="tab" data-tab="images">镜像</button>
+    <button class="tab" data-tab="nodes">节点 <span class="n" id="tab-count-nodes"></span></button>
+    <button class="tab" data-tab="history">历史</button>
+    <button class="tab" data-tab="notifications">通知 <span class="n" id="tab-count-notifications"></span></button>
+    <button class="tab" data-tab="settings">设置</button>
+  </nav>
+  <div class="top-right">
+    <span id="global-status" class="top-state"><span class="led"></span>加载中</span>
+    <button id="selfcheck-pill" class="btn tiny seal" type="button" hidden>有新版本</button>
+    <button id="btn-theme" class="btn icon" type="button" title="切换深色模式" aria-label="切换深色模式">
+      <svg class="i-sun" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.2v1.6M8 13.2v1.6M1.2 8h1.6M13.2 8h1.6M3.2 3.2l1.1 1.1M11.7 11.7l1.1 1.1M12.8 3.2l-1.1 1.1M4.3 11.7l-1.1 1.1"/></svg>
+      <svg class="i-moon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M13.2 9.6A5.6 5.6 0 016.4 2.8 5.6 5.6 0 1013.2 9.6z"/></svg>
     </button>
+    <button id="btn-scan" class="btn seal" type="button">扫描</button>
+    <button id="btn-force" class="btn plain force-btn" type="button" title="忽略去重，重新广播全部差异">强制</button>
   </div>
 </header>
 
-<section class="stats" id="stats"></section>
-
-<nav class="tabs">
-  <button class="tab active" data-tab="containers">容器</button>
-  <button class="tab" data-tab="nodes">节点</button>
-  <button class="tab" data-tab="images">镜像</button>
-  <button class="tab" data-tab="tasks">更新历史</button>
-  <button class="tab" data-tab="notifications">通知</button>
-  <button class="tab" data-tab="settings">设置</button>
-</nav>
-
 <main>
-  <section id="panel-containers" class="panel active">
-    <div class="panel-head">
-      <h2>容器</h2>
-      <div class="panel-head-right">
-        <input id="container-search" class="input" type="search" placeholder="搜索容器或镜像">
-      </div>
+  <!-- ============ 主页：只读概览 ============ -->
+  <section id="panel-home" class="panel active">
+    <div class="dash">
+      <div class="dash-main" id="home-main"></div>
+      <aside class="dash-side" id="home-side"></aside>
     </div>
-    <div id="containers-body" class="table-wrap"></div>
   </section>
 
-  <section id="panel-nodes" class="panel">
-    <div class="panel-head">
-      <h2>远程节点</h2>
-      <span id="nodes-summary" class="hint"></span>
-      <div class="panel-head-right">
-        <button id="btn-refresh-nodes" class="btn ghost">刷新</button>
-        <button id="btn-add-node" class="btn">添加节点</button>
+  <!-- ============ 容器 ============ -->
+  <section id="panel-containers" class="panel">
+    <div class="split">
+      <div class="list-col">
+        <div class="page-head">
+          <h1>容器</h1>
+          <span class="meta" id="containers-meta"></span>
+          <div class="right">
+            <input id="container-search" class="search" type="search" placeholder="搜索容器或镜像">
+          </div>
+        </div>
+        <div id="containers-body" class="rows"></div>
       </div>
+      <aside class="detail-col" id="container-detail"></aside>
     </div>
-
-    <div id="node-form" class="node-form" hidden>
-      <div class="node-form-grid">
-        <label class="node-field">
-          <span>节点名称</span>
-          <input id="node-name" class="input" placeholder="群晖 / 香港VPS" maxlength="40">
-        </label>
-        <label class="node-field">
-          <span>Hub 访问地址</span>
-          <input id="node-hub" class="input" placeholder="http://192.168.2.10:19999">
-        </label>
-      </div>
-      <p class="hint">
-        填<strong>目标机访问本服务</strong>用的地址。同一个局域网填内网 IP，外网填公网域名或隧道地址。
-        生成之后这个地址就固定了，填错只能删掉节点重新添加。
-      </p>
-      <div class="node-form-actions">
-        <button id="btn-node-create" class="btn primary">生成安装命令</button>
-        <button id="btn-node-cancel" class="btn ghost">取消</button>
-      </div>
-      <div id="node-result" hidden></div>
-    </div>
-
-    <div id="nodes-body" class="nodes-list"></div>
   </section>
 
+  <!-- ============ 镜像 ============ -->
   <section id="panel-images" class="panel">
-    <div class="panel-head">
-      <h2>镜像</h2>
-      <div class="panel-head-right">
-        <input id="image-search" class="input" type="search" placeholder="搜索镜像">
-        <button id="btn-add" class="btn ghost">添加远端监控</button>
-        <button id="btn-remove-picked" class="btn ghost danger">删除所选</button>
-        <button id="btn-clean" class="btn ghost danger">清理镜像</button>
+    <div class="pad">
+      <div class="page-head">
+        <h1>镜像</h1>
+        <span class="meta" id="images-meta"></span>
+        <div class="right">
+          <input id="image-search" class="search" type="search" placeholder="搜索镜像">
+          <button id="btn-add" class="btn tiny" type="button">添加远端监控</button>
+          <button id="btn-remove-picked" class="btn tiny danger" type="button">删除所选</button>
+          <button id="btn-clean" class="btn tiny" type="button">清理</button>
+        </div>
       </div>
+      <div id="images-body" class="table-wrap"></div>
     </div>
-    <div id="images-body" class="table-wrap"></div>
   </section>
 
-  <section id="panel-tasks" class="panel">
-    <div class="panel-head">
-      <h2>更新历史</h2>
-      <span class="hint">点击任意一行查看完整执行日志</span>
+  <!-- ============ 节点 ============ -->
+  <section id="panel-nodes" class="panel">
+    <div class="pad">
+      <div class="page-head">
+        <h1>节点</h1>
+        <span class="meta" id="nodes-summary"></span>
+        <div class="right">
+          <button id="btn-refresh-nodes" class="btn tiny" type="button">刷新</button>
+          <button id="btn-add-node" class="btn tiny seal" type="button">添加节点</button>
+        </div>
+      </div>
+
+      <div id="node-form" class="node-form" hidden>
+        <div class="node-form-grid">
+          <label class="node-field">
+            <span>节点名称</span>
+            <input id="node-name" class="input" placeholder="群晖 / 香港VPS" maxlength="40">
+          </label>
+          <label class="node-field">
+            <span>Hub 访问地址</span>
+            <input id="node-hub" class="input" placeholder="http://192.168.2.10:19999">
+          </label>
+        </div>
+        <p class="field-hint">
+          填<strong>目标机访问本服务</strong>用的地址。同一个局域网填内网 IP，外网填公网域名或隧道地址。
+          生成之后这个地址就固定了，填错只能删掉节点重新添加。
+        </p>
+        <div class="node-form-actions">
+          <button id="btn-node-create" class="btn fill tiny" type="button">生成安装命令</button>
+          <button id="btn-node-cancel" class="btn tiny" type="button">取消</button>
+        </div>
+        <div id="node-result" hidden></div>
+      </div>
+
+      <div id="nodes-body" class="nodes-list"></div>
     </div>
-    <div id="tasks-body" class="table-wrap"></div>
   </section>
 
+  <!-- ============ 历史：更新记录 ============ -->
+  <section id="panel-history" class="panel">
+    <div class="pad">
+      <div class="page-head">
+        <h1>更新历史</h1>
+        <span class="meta" id="records-meta"></span>
+      </div>
+
+      <div class="sec-label"><b>全部更新</b><span id="tasks-count"></span></div>
+      <div id="tasks-body" class="table-wrap"></div>
+    </div>
+  </section>
+
+  <!-- ============ 通知 ============ -->
   <section id="panel-notifications" class="panel">
-    <div class="panel-head">
-      <h2>更新通知</h2>
-      <div class="panel-head-right">
-        <button id="btn-read-all" class="btn ghost">全部已读</button>
-        <button id="btn-clear-read" class="btn ghost">清空已读</button>
+    <div class="pad">
+      <div class="page-head">
+        <h1>通知</h1>
+        <span class="meta" id="notifs-count"></span>
+        <div class="right">
+          <button id="btn-read-all" class="btn tiny" type="button">全部已读</button>
+          <button id="btn-clear-read" class="btn tiny plain" type="button">清空已读</button>
+        </div>
       </div>
+
+      <div id="notifications-body" class="table-wrap"></div>
     </div>
-    <div id="notifications-body" class="table-wrap"></div>
   </section>
 
+  <!-- ============ 设置 ============ -->
   <section id="panel-settings" class="panel">
-    <div class="panel-head">
-      <h2>设置</h2>
-      <span class="hint">保存后立即生效，无需重启</span>
-    </div>
-    <div class="settings-grid">
-      <form id="settings-form" class="form"></form>
-      <aside id="settings-guide" class="settings-guide"></aside>
+    <div class="doc">
+      <nav class="doc-nav" id="settings-nav">
+        <div class="grp">监控</div>
+        <a href="#s-scan" class="on">扫描与检测</a>
+        <a href="#s-notify">通知渠道</a>
+        <a href="#s-update">更新与回滚</a>
+        <div class="grp">系统</div>
+        <a href="#s-nodes">远程节点</a>
+        <a href="#s-security">访问与凭据</a>
+        <a href="#s-about">关于</a>
+      </nav>
+      <div class="doc-body">
+        <form id="settings-form" class="form"></form>
+      </div>
     </div>
   </section>
 </main>
@@ -189,7 +204,7 @@
   <div class="modal-card update-card">
     <div class="update-head">
       <h3 id="update-title">发现新版本</h3>
-      <button class="btn ghost small" type="button" data-close-modal="1">关闭</button>
+      <button class="btn tiny plain" type="button" data-close-modal="1">关闭</button>
     </div>
     <div id="update-body"></div>
   </div>
@@ -212,7 +227,7 @@
     <div id="clean-preview" class="clean-preview"></div>
     <div class="form-actions">
       <button type="button" class="btn danger" id="btn-clean-ok">确认清理</button>
-      <button type="button" class="btn ghost" data-close-modal="1">取消</button>
+      <button type="button" class="btn" data-close-modal="1">取消</button>
     </div>
   </div>
 </div>
@@ -229,7 +244,7 @@
   <div class="drawer-panel">
     <div class="drawer-head">
       <h3 id="drawer-title">详情</h3>
-      <button class="btn ghost" data-close="1">关闭</button>
+      <button class="btn tiny" data-close="1">关闭</button>
     </div>
     <pre id="drawer-body" class="log"></pre>
   </div>

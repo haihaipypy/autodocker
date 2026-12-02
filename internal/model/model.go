@@ -453,14 +453,21 @@ type NodeContainerView struct {
 
 // Settings 可在线调整的运行时设置。
 type Settings struct {
-	ScanInterval      int    `json:"scan_interval"`       // 秒，0 表示关闭周期扫描
-	AutoUpdate        bool   `json:"auto_update"`         // 无需确认直接更新
-	RequireConfirm    bool   `json:"require_confirm"`     //
-	RollbackOnFailure bool   `json:"rollback_on_failure"` //
-	KeepOldContainer  bool   `json:"keep_old_container"`  //
-	HealthCheckWait   int    `json:"health_check_wait"`   // 秒
-	RegistryMirror    string `json:"registry_mirror"`
-	RegistryInsecure  bool   `json:"registry_insecure"`
+	ScanInterval      int  `json:"scan_interval"`       // 秒，0 表示关闭周期扫描
+	AutoUpdate        bool `json:"auto_update"`         // 无需确认直接更新
+	RequireConfirm    bool `json:"require_confirm"`     //
+	RollbackOnFailure bool `json:"rollback_on_failure"` //
+	KeepOldContainer  bool `json:"keep_old_container"`  //
+
+	// PruneOldImage 更新确认成功后删掉被替换下来的旧镜像。
+	//
+	// 用指针是为了区分「老库没有这个字段」与「用户显式关掉」：
+	// 缺失时按开启处理（与上一版「删旧容器」的默认行为一致），
+	// 若按 false 处理，用户升级上来会以为功能没做。
+	PruneOldImage    *bool  `json:"prune_old_image"`
+	HealthCheckWait  int    `json:"health_check_wait"` // 秒
+	RegistryMirror   string `json:"registry_mirror"`
+	RegistryInsecure bool   `json:"registry_insecure"`
 
 	// NodeMirrorFollow 把上面这份加速地址下发给所有节点（默认开）。
 	//

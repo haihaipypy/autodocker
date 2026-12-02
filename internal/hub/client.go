@@ -331,15 +331,15 @@ func (c *Client) handleCmd(ctx context.Context, f hubproto.Frame) {
 			c.ack(f, false, "这台 Agent 未启用更新能力")
 			return
 		}
-		if c.up.Busy() {
-			c.ack(f, false, hubproto.ErrBusy)
-			return
-		}
 		// 先回执再动手：重建要几十秒到几分钟，回执必须立刻发出去，
 		// 否则 Hub 只能等到结束才知道这条指令到底有没有被接受。
 		// 后续进度一律走 event 帧，回执只表示「收到并开工」。
+		//
+		// 同时排队而不是拒绝：机器上已经有一个更新在跑时，第二条指令
+		// 不该被拒成失败 —— 它排到后面，等前一个结束自动续跑。runUpdate
+		// 放进独立 goroutine，Run 内部会按锁排队，不会卡住 WS 帧处理。
 		c.ack(f, true, "已开始更新")
-		c.runUpdate(ctx, cmd)
+		go c.runUpdate(ctx, cmd)
 
 	case hubproto.ActionPull:
 		var cmd hubproto.Cmd
@@ -352,12 +352,8 @@ func (c *Client) handleCmd(ctx context.Context, f hubproto.Frame) {
 			c.ack(f, false, "这台 Agent 未启用更新能力")
 			return
 		}
-		if c.up.Busy() {
-			c.ack(f, false, hubproto.ErrBusy)
-			return
-		}
 		c.ack(f, true, "开始拉取镜像")
-		c.runPull(ctx, cmd)
+		go c.runPull(ctx, cmd)
 
 	case hubproto.ActionUpgrade:
 		var cmd hubproto.Cmd
@@ -499,6 +495,7 @@ func (c *Client) runUpdate(parent context.Context, cmd hubproto.Cmd) {
 		ContainerID:   cmd.ContainerID,
 		ContainerName: name,
 		TriggeredBy:   "hub",
+		PruneOldImage: cmd.PruneImage,
 		OnProgress: func(line string) {
 			if time.Since(lastSent) < 900*time.Millisecond {
 				return
