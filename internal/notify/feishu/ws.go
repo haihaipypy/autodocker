@@ -102,7 +102,8 @@ func (m *LongConnManager) Ensure(appID, appSecret string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if appID == m.appID && appSecret == m.appSecret {
+	// 加上 running：关掉渠道后 Stop() 保留凭据，再打开时必须能重连。
+	if appID == m.appID && appSecret == m.appSecret && m.running {
 		return
 	}
 

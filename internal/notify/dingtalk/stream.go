@@ -121,7 +121,8 @@ func (m *StreamManager) Ensure(cfg Config) {
 	same := m.cfg.ClientID == cfg.ClientID &&
 		m.cfg.ClientSecret == cfg.ClientSecret &&
 		m.cfg.APIBase == cfg.APIBase
-	if same {
+	// 加上 running：关掉渠道后 Stop() 保留凭据，再打开时必须能重连。
+	if same && m.running {
 		m.cfg = cfg // 会话/模板可能变了，记住新值但不重连
 		return
 	}

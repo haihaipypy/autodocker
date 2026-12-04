@@ -1529,30 +1529,33 @@ func (s *Server) ApplySettings(in model.Settings) {
 	// 访问密码可以在页面里改：留空即关闭登录，保存后下一个请求就按新凭据校验。
 	s.setAuth(in.AdminUser, in.AdminPassword)
 	s.nt.ApplyChannel(in.NotifyChannel)
-	s.nt.ApplyFeishu(in.FeishuAppID, in.FeishuAppSecret, in.FeishuChatID)
+
+	// 开关同样按「缺失就按凭据推导」处理：老客户端或脚本 PUT 时不会带这几个字段，
+	// 一律当 false 会把用户正在用的渠道全关掉，而且下次打开页面才看得出来。
+	// 算一次同时给链路和推送用：两边必须看到同一个值，否则会出现
+	// 「长连接停了、页面却显示已启用」这种对不上的状态。
+	feOn := enabledOrDefault(in.FeishuEnabled, feishuReady(in))
+	tgOn := enabledOrDefault(in.TelegramEnabled, in.TelegramBotToken != "" && in.TelegramChatID != "")
+	dtOn := enabledOrDefault(in.DingTalkEnabled, dingtalkReady(in))
+	wcOn := enabledOrDefault(in.WeComEnabled, wecomReady(in))
+
+	s.nt.ApplyFeishu(in.FeishuAppID, in.FeishuAppSecret, in.FeishuChatID, feOn)
 	s.nt.ApplyTelegram(telegram.Config{
 		Token:   in.TelegramBotToken,
 		ChatID:  in.TelegramChatID,
 		APIBase: in.TelegramAPIBase,
 		Proxy:   in.TelegramProxy,
-	})
+	}, tgOn)
 	s.nt.ApplyDingTalk(dingtalk.Config{
 		ClientID:       in.DingTalkClientID,
 		ClientSecret:   in.DingTalkClientSecret,
 		CardTemplateID: in.DingTalkCardTemplateID,
 		ConversationID: in.DingTalkConversationID,
-	})
+	}, dtOn)
 	s.nt.ApplyWeCom(wecom.Config{
 		BotID:  in.WeComBotID,
 		Secret: in.WeComSecret,
 		ChatID: in.WeComChatID,
-	})
-	// 开关同样按「缺失就按凭据推导」处理：老客户端或脚本 PUT 时不会带这几个字段，
-	// 一律当 false 会把用户正在用的渠道全关掉，而且下次打开页面才看得出来。
-	s.nt.ApplyNotifyEnabled(
-		enabledOrDefault(in.FeishuEnabled, feishuReady(in)),
-		enabledOrDefault(in.TelegramEnabled, in.TelegramBotToken != "" && in.TelegramChatID != ""),
-		enabledOrDefault(in.DingTalkEnabled, dingtalkReady(in)),
-		enabledOrDefault(in.WeComEnabled, wecomReady(in)),
-	)
+	}, wcOn)
+	s.nt.ApplyNotifyEnabled(feOn, tgOn, dtOn, wcOn)
 }

@@ -201,8 +201,10 @@ func (s *Service) WeCom() *wecom.Manager { return s.wc }
 
 // ApplyNotifyEnabled 下发四个渠道的开关状态。
 //
-// 关掉只影响「要不要推新提醒」，不断开回调链路 ——
-// 断了的话，用户重新打开之前发出去的那批卡片就再也改不动状态了。
+// 关掉的渠道不再推新提醒，按钮回调链路也一并停掉 —— 长轮询和 WebSocket
+// 只要凭据在就一直占着连接、持续收发心跳，用户既然关了就不该再花这份资源。
+// 之前发出去的卡片仍然能改状态：editDelivery 走的是各平台的 HTTP 接口，
+// 不依赖本地这条链路，所以关掉不会让旧卡片永远停在「待更新」。
 func (s *Service) ApplyNotifyEnabled(feishu, telegramCh, dingtalkCh, wecomCh bool) {
 	s.enMu.Lock()
 	s.enabled[model.ChannelFeishu] = feishu
@@ -303,31 +305,45 @@ func (s *Service) NotifyReady() bool {
 
 // ApplyFeishu 应用一份飞书配置并确保长连接相应收敛。
 //
-// 网页设置保存后由 API 层调用；凭据留空即视为关闭飞书通知，
-// 长连接也会一并停掉，避免拿着无效凭据反复重连刷日志。
-func (s *Service) ApplyFeishu(appID, appSecret, chatID string) {
+// enabled 为 false 时停掉长连接：关掉的渠道不该继续占着连接收心跳。
+// 凭据仍然保留，重新打开开关即可恢复；editDelivery 走 HTTP 接口，
+// 不依赖这条链路，旧卡片的状态照常能改。
+func (s *Service) ApplyFeishu(appID, appSecret, chatID string, enabled bool) {
 	s.fs.SetCredentials(appID, appSecret)
 	s.fs.SetChatID(chatID)
-	s.lc.Ensure(appID, appSecret)
+	if enabled {
+		s.lc.Ensure(appID, appSecret)
+	} else {
+		s.lc.Stop()
+	}
 }
 
 // ApplyTelegram 应用一份 Telegram 配置并让长轮询收敛到对应状态。
 //
-// 只有 token 就会开始轮询（chat_id 可以为空）：用户把 bot 拉进群说句话，
-// 设置页就能从「最近会话」里把 chat_id 挑出来，不必去手工翻 getUpdates 的返回。
-func (s *Service) ApplyTelegram(cfg telegram.Config) {
+// enabled 为 false 时停掉长轮询：关掉的渠道不该继续一遍遍问 getUpdates。
+// 凭据仍然保留，重新打开开关即可恢复；editDelivery 走 HTTP 接口，
+// 不依赖这条链路，旧消息的状态照常能改。
+func (s *Service) ApplyTelegram(cfg telegram.Config, enabled bool) {
 	s.tg.SetOptions(cfg)
-	s.tp.Ensure(cfg)
+	if enabled {
+		s.tp.Ensure(cfg)
+	} else {
+		s.tp.Stop()
+	}
 }
 
 // ApplyDingTalk 应用一份钉钉配置。
 //
-// 只有应用凭据就会拉起 Stream 长连接（会话与模板可以后补）：
-// 会话 ID 只能靠「机器人在群里收到一条消息」带上来，
-// 而收消息的前提就是长连接已经在线 —— 等填完会话再连，就永远等不到。
-func (s *Service) ApplyDingTalk(cfg dingtalk.Config) {
+// enabled 为 false 时停掉 Stream 长连接：关掉的渠道不该继续收发心跳。
+// 凭据仍然保留，重新打开开关即可恢复；editDelivery 走 HTTP 接口，
+// 不依赖这条链路，旧卡片的状态照常能改。
+func (s *Service) ApplyDingTalk(cfg dingtalk.Config, enabled bool) {
 	s.dg.SetOptions(cfg)
-	s.ds.Ensure(cfg)
+	if enabled {
+		s.ds.Ensure(cfg)
+	} else {
+		s.ds.Stop()
+	}
 }
 
 // DingTalkChats 机器人在钉钉上最近收到过消息的会话。
@@ -382,11 +398,15 @@ func (s *Service) DingTalkStreamRunning() bool { return s.ds.Running() }
 
 // ApplyWeCom 应用一份企业微信配置并让长连接收敛。
 //
-// 只要 BotID + Secret 就会拉起长连接（会话可以后补）：
-// chatid 只能靠「机器人在群里收到一条消息」带上来，而收消息的前提
-// 就是长连接已经在线 —— 等填完会话再连，就永远等不到。
-func (s *Service) ApplyWeCom(cfg wecom.Config) {
-	s.wc.Ensure(cfg)
+// enabled 为 false 时停掉长连接：关掉的渠道不该继续收发心跳。
+// 凭据仍然保留，重新打开开关即可恢复；editDelivery 走 HTTP 接口，
+// 不依赖这条链路，旧卡片的状态照常能改。
+func (s *Service) ApplyWeCom(cfg wecom.Config, enabled bool) {
+	if enabled {
+		s.wc.Ensure(cfg)
+	} else {
+		s.wc.Stop()
+	}
 }
 
 // WeComChats 机器人在企业微信上最近收到过消息的会话。

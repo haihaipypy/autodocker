@@ -63,7 +63,9 @@ func (m *PollManager) Ensure(cfg Config) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if cfg == m.cfg {
+	// 加上 running：用户关掉渠道时 Stop() 会把 cfg 留着（凭据不能丢），
+	// 之后再打开开关、Ensure 同一份配置时必须能重新拉起轮询。
+	if cfg == m.cfg && m.running {
 		return
 	}
 	m.stopLocked()

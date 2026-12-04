@@ -11,6 +11,9 @@ const state = {
   tasks: [],
   notifications: [],
   settings: null,
+  // 本次会话是否手动点过渠道 chip。没点过时设置页按「已启用优先」定位，
+  // 点过之后尊重用户当前的选择；刷新页面即重置。
+  channelPicked: false,
   tab: 'home',
   containerSearch: '',
   imageSearch: '',
@@ -1941,16 +1944,18 @@ const CHANNELS = [
 
 // currentChannel 当前应该显示哪个渠道的设置。
 //
-// 未指定时按「谁配好了用谁」推断，与后端 EffectiveChannel 的判断保持一致；
-// 都没配就默认显示飞书（它是第一个做的，也是文档里最先讲的）。
+// 落库里的 notify_channel 只是「上次保存时正在看的那一页」，可能是早已停用的渠道
+// —— 停在企业微信上就是这么来的。打开设置页时要定位到真正在用的那个：
+// 按清单顺序取第一个「已启用且凭据齐全」的渠道，都没有就显示最左边（飞书）。
+// 本次会话里用户主动点过渠道 chip 时仍以他的选择为准：他可能就是去配置一个暂停的渠道。
 function currentChannel() {
   const s = state.settings || {};
-  const ch = s.notify_channel;
-  if (ch === 'telegram' || ch === 'feishu' || ch === 'dingtalk' || ch === 'wecom') return ch;
-  if (!s.feishu_app_id && s.telegram_bot_token) return 'telegram';
-  if (!s.feishu_app_id && !s.telegram_bot_token && s.dingtalk_client_id) return 'dingtalk';
-  if (!s.feishu_app_id && !s.telegram_bot_token && !s.dingtalk_client_id && s.wecom_bot_id) return 'wecom';
-  return 'feishu';
+  const picked = s.notify_channel;
+  if (state.channelPicked && CHANNELS.some((c) => c.id === picked)) return picked;
+  for (const c of CHANNELS) {
+    if (channelEnabledState(c.id) && channelConfigured(c.id)) return c.id;
+  }
+  return CHANNELS[0].id;
 }
 
 function channelConfigured(id) {
@@ -2033,7 +2038,8 @@ function channelChipsHtml(ch) {
 
 // channelSwitchHtml 渠道总开关。
 //
-// 关掉只停「推新提醒」：凭据、模板、会话全部保留，已发出去的卡片也照样回写状态。
+// 关掉会停掉长连接 / 长轮询并停止推送：凭据、模板、会话全部保留，
+// 已发出去的卡片仍照样回写状态（走各平台 HTTP 接口），但按钮点击不响应。
 // 文案必须把「配置保留」说清楚，否则用户会担心关一下就等于清空，只能一直开着。
 function channelSwitchHtml(id, name) {
   const on = channelEnabledState(id);
@@ -2042,7 +2048,7 @@ function channelSwitchHtml(id, name) {
   if (ready) {
     hint = on
       ? '发现新版本时推送到这个渠道'
-      : '已暂停：配置保留，不再推送新提醒';
+      : '已暂停：配置保留，链路已停止；重新打开即恢复';
   }
   return `
     <div class="chan-switch">
@@ -2348,7 +2354,9 @@ function telegramGuideHtml() {
   const live = state.stats && state.stats.telegram_polling;
   const statusText = !s.telegram_bot_token
     ? '未配置，发现新版本只会记录在「通知」标签里'
-    : (live ? '已配置，按钮回调长轮询运行中' : '已配置，但长轮询尚未就绪（保存后稍等片刻，或看下方报错）');
+    : !channelEnabledState('telegram')
+      ? '已暂停，按钮回调长轮询已停止（打开上方开关后恢复）'
+      : (live ? '已配置，按钮回调长轮询运行中' : '已配置，但长轮询尚未就绪（保存后稍等片刻，或看下方报错）');
   return `
     <div class="guide-card">
       <h3>Telegram · 配置流程</h3>
@@ -2367,8 +2375,8 @@ function telegramGuideHtml() {
             它回你一串 <code>123456789:AAH…</code>，这就是 <b>Bot Token</b>，填到左侧。
           </li>
           <li>
-            <b>保存一次</b>：点页面底部「保存设置」。填了 Token 服务就会开始长轮询，
-            这一步不做，后面的会话 ID 读不到。
+            <b>打开开关并保存</b>：把上方「启用 Telegram 通知」打开，再点页面底部「保存设置」。
+            开关关着时长轮询不会启动，后面的会话 ID 读不到。
           </li>
           <li>
             <b>让 bot 收到一条消息</b>：把 bot 拉进目标群（群里加成员时搜它的用户名），
@@ -2595,7 +2603,7 @@ function renderSettings() {
 
     <section class="sec" id="s-notify">
     <h2>通知渠道</h2>
-    <p class="field-hint">发现新版本时把提醒推到哪里。<b>开着开关、凭据齐全的渠道都会收到</b>；关掉某个渠道只是不再推新提醒，配置一项都不会丢。右栏是当前所选渠道的完整配置流程 —— 选谁只决定改哪份配置。</p>
+    <p class="field-hint">发现新版本时把提醒推到哪里。<b>开着开关、凭据齐全的渠道都会收到</b>；关掉某个渠道会停掉它的长连接 / 长轮询、不再推新提醒，配置一项都不会丢，重新打开即恢复。右栏是当前所选渠道的完整配置流程 —— 选谁只决定改哪份配置。</p>
     <div class="channel-picker">${channelChipsHtml(ch)}</div>
     ${channelSwitchHtml(ch, chName)}
     ${fields}
@@ -4164,6 +4172,9 @@ document.addEventListener('click', async (ev) => {
   if (chip) {
     stashChannelFields();
     if (state.settings) state.settings.notify_channel = chip.dataset.channel;
+    // 只在本次会话内记住这次点击：刷新后仍按「已启用优先」定位，
+    // 免得上次随手点开的暂停渠道又变成每次进设置页的落点。
+    state.channelPicked = true;
     renderSettings();
     return;
   }

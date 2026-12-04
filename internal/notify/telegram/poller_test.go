@@ -95,6 +95,42 @@ func TestPollManagerIgnoresBacklogCallback(t *testing.T) {
 	}
 }
 
+// 关掉渠道必须真的停轮询 —— 用户说「我关了」就是不想再为这个渠道付流量。
+// 重新打开时 cfg 与上次相同，Ensure 不能被「配置没变」骗过去直接返回。
+func TestPollManagerStopThenRestart(t *testing.T) {
+	srv, calls := fakeBot(t, `[]`)
+	m := NewPollManager(context.Background(), &countingHandler{}, discardLogger())
+	cfg := Config{Token: "123:abc", ChatID: "-1001234567890", APIBase: srv.URL}
+
+	m.Ensure(cfg)
+	if !m.Running() {
+		t.Fatal("打开后轮询应当启动")
+	}
+
+	m.Stop()
+	if m.Running() {
+		t.Fatal("关闭后轮询必须停止")
+	}
+	before := atomic.LoadInt32(calls)
+	time.Sleep(120 * time.Millisecond)
+	if after := atomic.LoadInt32(calls); after != before {
+		t.Fatalf("停止后仍在请求 Telegram：%d → %d", before, after)
+	}
+
+	m.Ensure(cfg)
+	if !m.Running() {
+		t.Fatal("重新打开同一份配置后轮询必须恢复")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && atomic.LoadInt32(calls) <= before {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after := atomic.LoadInt32(calls); after <= before {
+		t.Fatalf("恢复后没有新的 getUpdates 请求：%d", after)
+	}
+	m.Stop()
+}
+
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
