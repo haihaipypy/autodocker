@@ -2552,6 +2552,21 @@ function pushSnippet(token) {
   ].join('\n');
 }
 
+// excludedContainersHtml 设置页里的「已排除的容器」清单。
+//
+// 排除名单是持久化的：刷新页面、升级应用都还在。这里只负责展示与恢复，
+// 没有输入框让用户手填 —— 手填名字一旦拼错就永远不生效，排查起来很烦。
+function excludedContainersHtml(s) {
+  const list = Array.isArray(s.excluded_containers) ? s.excluded_containers.filter(Boolean) : [];
+  if (!list.length) return '<p class="excluded-note">暂无。在「容器」页点「移除监控」的容器会出现在这里。</p>';
+  return list.map((name) => `
+    <div class="excluded-row">
+      <span class="excluded-name">${esc(name)}</span>
+      <button type="button" class="btn tiny" data-restore-container="${esc(name)}">恢复监控</button>
+    </div>
+  `).join('');
+}
+
 function renderSettings() {
   const s = state.settings;
   if (!s) return;
@@ -2598,6 +2613,14 @@ function renderSettings() {
           所以这里配一次就够，不用去改 <code>daemon.json</code>。
         </p>
         <div id="registry-test-result" class="registry-test" hidden></div>
+      </div>
+      <div class="field">
+        <label>已排除的容器</label>
+        <p class="field-hint">
+          在「容器」页点过「移除监控」的容器列在这里，巡检不会再把它们加回来。
+          点「恢复监控」后，下一轮巡检重新纳入。
+        </p>
+        <div class="excluded-list">${excludedContainersHtml(s)}</div>
       </div>
     </section>
 
@@ -3125,14 +3148,31 @@ async function setMode(id, mode) {
 
 // 移除一条容器监控记录（不动容器本身）
 async function removeMonitorItem(id) {
-  if (!confirm('确定移除这条监控记录？不会影响正在运行的容器。')) return;
+  if (!confirm('确定不再监控这个容器？容器本身不会动，之后巡检也不会再把它加回来；想恢复可到「设置 → 扫描与检测」。')) return;
   try {
     await api('/api/images/' + id, { method: 'DELETE' });
-    toast('已移除');
+    toast('已移除监控，可在设置页恢复');
+    loadContainers();
+    loadStats();
+    loadSettings();
+  } catch (e) {
+    toast('移除失败：' + e.message, 'danger');
+  }
+}
+
+// 恢复一个被「移除监控」永久排除的容器。
+async function restoreMonitorItem(name) {
+  try {
+    await api('/api/images/restore', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    toast('已恢复监控，下一轮巡检会重新纳入');
+    loadSettings();
     loadContainers();
     loadStats();
   } catch (e) {
-    toast('移除失败：' + e.message, 'danger');
+    toast('恢复失败：' + e.message, 'danger');
   }
 }
 
@@ -3307,6 +3347,9 @@ function settingsPayload() {
   const cur = state.settings || {};
   return {
     scan_interval: Number($('#scan_interval').value),
+    // 排除名单由「移除监控 / 恢复监控」单独维护，页面上没有输入框。
+    // 原样回传，否则保存一次设置就把永久排除全清空了。
+    excluded_containers: prev.excluded_containers || [],
     health_check_wait: Number($('#health_check_wait').value),
     notify_channel: currentChannel(),
     feishu_app_id: cur.feishu_app_id || '',
@@ -4029,6 +4072,12 @@ document.addEventListener('click', async (ev) => {
     const target = document.querySelector(docNav.getAttribute('href'));
     if (target) target.scrollIntoView({ block: 'start', behavior: 'smooth' });
     document.querySelectorAll('.doc-nav a').forEach((a) => a.classList.toggle('on', a === docNav));
+    return;
+  }
+
+  const restoreExcluded = ev.target.closest('button[data-restore-container]');
+  if (restoreExcluded) {
+    restoreMonitorItem(restoreExcluded.dataset.restoreContainer);
     return;
   }
 

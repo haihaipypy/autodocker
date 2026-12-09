@@ -2,12 +2,15 @@
 
 > 返回 [README](../README.md)
 
-一次发版包含两份产物，**版本号必须一致**：
+一次发版三处同步，**版本号必须一致**：
 
 | 产物 | 去处 | 版本号来源 |
 | --- | --- | --- |
-| Docker 镜像 `ghcr.io/haihaipypy/autodocker` | GitHub Container Registry | `git tag vX.Y.Z` |
-| 飞牛应用包 `Autodocker.fpk` | GitHub Releases | `fnos/manifest` 的 `version` |
+| 源码 Release | GitHub Releases（只有源码，不附 `.fpk`） | `git tag vX.Y.Z` |
+| Docker 镜像 `ghcr.io/haihaipypy/autodocker` | Docker Hub / GHCR | `git tag vX.Y.Z` |
+| 飞牛应用包 `Autodocker.fpk` | 飞牛开发者中心 → 应用中心上架 | `fnos/manifest` 的 `version` |
+
+Release 只发布源码与更新说明；飞牛用户从应用中心搜索「Docker 更新助手」安装或升级。
 
 ## 一、改版本号
 
@@ -36,7 +39,7 @@ node --check web/app.js
 
 `gofmt -l .` 应该什么都不输出。
 
-## 三、打飞牛应用包
+## 三、打飞牛应用包（仅上架应用中心时用）
 
 ```bash
 rm -f fnos/app/bin/autodocker      # 必做，见下方说明
@@ -53,7 +56,11 @@ rm -f fnos/app/bin/autodocker      # 必做，见下方说明
 tar -tzf Autodocker.fpk | head -30
 ```
 
-`.fpk` **不进 git**（体积 6 MB 左右），只作为 Release 附件。
+`.fpk` **不进 git**（体积 6 MB 左右），上传到飞牛开发者中心；不放进 GitHub Release。
+
+> 签名包用 `FNPACK=/c/Users/akira/.workbuddy/binaries/fnpack/fnpack-1.3.4.exe ./build-fpk.sh`
+> 打（默认脚本会自动选这个支持 `cert` 的版本），证书提前用
+> `fnpack cert import -key developer.key -crt developer.crt` 导入。
 
 ## 四、推送代码
 
@@ -119,55 +126,24 @@ Docker Hub 那一段需要一次性配置两个 secret，见下一节；没配�
 > 换用户名只改 secret，不用动代码。
 > 若 Docker Hub 账号属于某个组织，把 secret 填成 `组织名`，并确认该账号有推送权限。
 
-## 七、建 Release 并上传 fpk
+## 七、建 Release（只发源码）
 
 ```bash
-gh release create v1.2.3 Autodocker.fpk \
-  --title "v1.2.3" \
-  --notes-file /tmp/notes.md
+gh release create v1.2.3 --title "v1.2.3" --notes-file /tmp/notes.md
 ```
 
-或者网页操作：仓库 → Releases → Draft a new release → 选 tag `v1.2.3` →
-把 `Autodocker.fpk` 拖进去。
+或者网页操作：仓库 → Releases → Draft a new release → 选 tag `v1.2.3` → 写说明 → 发布。
+**不要上传 `Autodocker.fpk` 或其他附件。**
 
 Release 说明按「新增 / 改进 / 修复」三段写，把 `manifest` 的 changelog 展开成可读条目。
-
-### 用 API 上传时注意两件事
-
-**1. 附件必须发原始字节，不要自己拼 multipart。**
-
-GitHub 的 uploads 接口支持直接 POST 二进制：
-
-```bash
-curl -X POST \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/octet-stream" \
-  --data-binary "@Autodocker.fpk" \
-  "https://uploads.github.com/repos/haihaipypy/autodocker/releases/$REL_ID/assets?name=Autodocker.fpk"
-```
-
-手写 multipart 时只要有一处格式不被接受，GitHub **不报错**，而是把整个请求体
-（含 boundary 与表单头）当作文件内容原样存下 —— 附件大小会多出几百字节，
-下载回来 head 一看开头是 `------boundary` 而不是 `1f8b`（gzip 魔数）。
-
-**2. 换过同名附件后，下载要先绕开 CDN 缓存。**
-
-同名 asset 删除后重传，`releases/download/...` 这个地址会继续返回**旧文件**，
-哈希与刚上传的完全不匹配。加个时间戳参数即可拿到新内容：
-
-```bash
-curl -sL -o dl.fpk "https://github.com/OWNER/REPO/releases/download/v1.2.3/Autodocker.fpk?t=$(date +%s)"
-```
-
-验完再决定要不要报警，别被缓存骗成「上传失败」。
 
 ## 八、发版前 checklist
 
 - [ ] `fnos/manifest` 的 `version` 与即将打的 tag 一致
 - [ ] `changelog` 已加本次条目，写的是用户能感知的变化
-- [ ] 删过 `fnos/app/bin/autodocker` 再打包
+- [ ] 上架飞牛应用中心时：删过 `fnos/app/bin/autodocker` 再用签名 fnpack 打包
 - [ ] `go test ./...` 与 `go vet ./...` 通过
 - [ ] main 推送后 Actions 通过
 - [ ] tag 推送后双架构镜像在 **Docker Hub 与 GHCR** 都出现，且 `latest` 已移动
-- [ ] Release 附上了 `Autodocker.fpk`，且解包能核对到新版本号
-- [ ] 下载附件比对 sha256 与本地一致（不一致先加 `?t=<时间戳>` 排掉 CDN 缓存）
+- [ ] Release 已发布，**只有源码、没有任何附件**
+- [ ] 飞牛开发者中心上传新包，应用中心能搜到新版本

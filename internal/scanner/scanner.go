@@ -80,10 +80,15 @@ type Notifier interface {
 // Options 扫描配置。
 type Options struct {
 	ExtraWatch        []string // 额外的纯远端监控项
-	ExcludeContainers []string // 不纳入监控的容器名
-	SelfContainer     string
-	SelfContainerID   string
-	Concurrency       int
+	ExcludeContainers []string // 不纳入监控的容器名，支持前缀（自升级辅助容器用）
+	// PermanentlyExcluded 是用户在「移除监控」里排除的容器名，精确匹配。
+	//
+	// 和 ExcludeContainers 分开是因为语义不同：前者是内部兜底（autodocker-old、helper），
+	// 可以用前缀；后者是用户明确点名，排除 foo 不能顺手把 foobar 也藏了。
+	PermanentlyExcluded []string
+	SelfContainer       string
+	SelfContainerID     string
+	Concurrency         int
 
 	// SkipImages 只扫容器维度，跳过「本机没被使用的镜像」。
 	//
@@ -290,6 +295,11 @@ func (s *Scanner) skip(c dockerx.Container, opt Options) bool {
 			continue
 		}
 		if c.Name == ex || strings.HasPrefix(c.Name, ex) {
+			return true
+		}
+	}
+	for _, ex := range opt.PermanentlyExcluded {
+		if ex != "" && c.Name == ex {
 			return true
 		}
 	}

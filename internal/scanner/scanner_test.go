@@ -569,3 +569,17 @@ func TestUncheckableReasonGivesComposeCommand(t *testing.T) {
 		t.Errorf("缺少工作目录时应只说 compose 目录：%s", msg)
 	}
 }
+
+// 「移除监控」是精确匹配：排除 foo 不能顺手把 foobar 也藏了。
+func TestPermanentExcludeIsExact(t *testing.T) {
+	s := &Scanner{}
+	opt := Options{PermanentlyExcluded: []string{"fmussic-sources"}}
+	c := dockerx.Container{ID: "c1", Name: "fmussic-sources", Image: "local/build:latest"}
+	if !s.skip(c, opt) {
+		t.Error("排除名单里的容器应当跳过")
+	}
+	c.Name = "fmussic-sources-web"
+	if s.skip(c, opt) {
+		t.Error("精确匹配不该按前缀把别的容器也排除")
+	}
+}

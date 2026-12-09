@@ -70,12 +70,12 @@
 
 ### 1. 飞牛 fnOS 应用包
 
-从 [Releases](https://github.com/haihaipypy/autodocker/releases/latest) 下载 `Autodocker.fpk`，
-应用中心 → 手动安装 → 选中它。
+应用已上架飞牛官方应用中心：打开**应用中心 → 搜索「Docker 更新助手」→ 安装**即可。
+装好桌面上点图标打开，也可直接访问 `http://<NAS_IP>:19999`。
 
-装完桌面出现「Docker 更新助手」，也可直接访问 `http://<NAS_IP>:19999`。
+![飞牛应用中心搜索「Docker 更新助手」](docs/images/fnos-appcenter.png)
 
-→ [飞牛安装与排障](docs/install-fnos.md)：自己打包、ARM 机型、运行身份
+→ [飞牛安装与排障](docs/install-fnos.md)：安装向导、运行身份、常见问题
 
 ### 2. Docker Compose（推荐）
 
@@ -313,7 +313,8 @@ bot 默认读不到群里的普通聊天（成员列表写「无权读取消息�
 | 1.12.x | ✅ 已发布 | 节点跟随 Hub 的加速源；节点失联告警；删除节点前确认；镜像 ID 起的容器可检测 |
 | 1.13.0 | ✅ 已发布 | compose 项目里的版本跟着改：更新时同步 `.env` / compose 文件里的 tag；更新成功后自动删旧镜像 |
 | 2.0.0 | ✅ 已发布 | 多个容器同时更新改为排队；「记录」拆成历史与通知两页；主页与设置页重做 |
-| 2.1.0 | ✅ 当前版本 | 设置页默认定位到已启用的渠道；关掉的渠道停掉长连接 / 长轮询，不再产生流量 |
+| 2.1.0 | ✅ 已发布 | 设置页默认定位到已启用的渠道；关掉的渠道停掉长连接 / 长轮询，不再产生流量 |
+| 2.2.0 | ✅ 当前版本 | 「移除监控」改为按容器名永久排除，可在设置页恢复；飞牛应用中心一站安装与升级 |
 | 更远 | 💭 待定 | x86 的 Hub 直接下发 ARM 二进制（不必退回镜像）、按节点单独设巡检间隔 |
 
 原则是宁可少做一步也不留半截：v1.7 只做「看得见」，是因为「点得动」需要进度回传配合，
@@ -342,7 +343,7 @@ MIT，见 [LICENSE](LICENSE)。
 
 | 文档 | 内容 |
 | --- | --- |
-| [install-fnos.md](docs/install-fnos.md) | 飞牛应用打包、安装、运行身份、排障 |
+| [install-fnos.md](docs/install-fnos.md) | 飞牛应用中心安装、运行身份、排障 |
 | [install-docker.md](docs/install-docker.md) | Docker / Compose 部署、全部环境变量、本地开发 |
 | [feishu.md](docs/feishu.md) | 飞书自建应用配置全流程（含截图） |
 | [telegram.md](docs/telegram.md) | Telegram bot 配置全流程、收不到消息的排查 |
@@ -353,7 +354,7 @@ MIT，见 [LICENSE](LICENSE)。
 | [remote-nodes.md](docs/remote-nodes.md) | 多节点监控的设计与取舍：架构、协议、数据模型、FN Connect 结论 |
 | [architecture.md](docs/architecture.md) | 技术选型、重建保真规则、存储坑位、测试 |
 | [faq.md](docs/faq.md) | 安全须知、已知边界、常见故障排查 |
-| [release.md](docs/release.md) | 版本号、CI、Docker Hub / GHCR、Release 上传 |
+| [release.md](docs/release.md) | 版本号、CI、Docker Hub / GHCR、源码 Release |
 
 ---
 

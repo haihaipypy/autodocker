@@ -2,15 +2,20 @@ package api
 
 import (
 	"encoding/hex"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/haihaipypy/autodocker/internal/config"
 	"github.com/haihaipypy/autodocker/internal/dockerx"
 	"github.com/haihaipypy/autodocker/internal/model"
+	"github.com/haihaipypy/autodocker/internal/scanner"
 	"github.com/haihaipypy/autodocker/internal/store"
 )
 
@@ -220,5 +225,103 @@ func TestNodeOfflineAfterClamped(t *testing.T) {
 	}
 	if _, after := s.NodeOfflineAlert(); after != 30*time.Minute {
 		t.Errorf("填 30 分钟应当照用，实际 %v", after)
+	}
+}
+
+// 「移除监控」按容器名永久排除：同一名字重复移除不能堆出一串重复项，
+// 恢复时只摘掉指定的那一个，别的容器不受影响。
+func TestExcludedContainersHelpers(t *testing.T) {
+	got, changed := addExcludedContainer(nil, "  fmussic-sources  ")
+	if !changed || len(got) != 1 || got[0] != "fmussic-sources" {
+		t.Fatalf("首次排除应当规整空格后加入，实际 %v / %v", got, changed)
+	}
+	got, changed = addExcludedContainer(got, "fmussic-sources")
+	if changed || len(got) != 1 {
+		t.Fatalf("重复排除不该动名单，实际 %v / %v", got, changed)
+	}
+	got, changed = addExcludedContainer(got, "lucky")
+	if !changed || len(got) != 2 {
+		t.Fatalf("第二个容器应当加上，实际 %v / %v", got, changed)
+	}
+	got, changed = removeExcludedContainer(got, "  fmussic-sources ")
+	if !changed || len(got) != 1 || got[0] != "lucky" {
+		t.Fatalf("恢复只应摘掉指定容器，实际 %v / %v", got, changed)
+	}
+	got, changed = removeExcludedContainer(got, "fmussic-sources")
+	if changed || len(got) != 1 {
+		t.Fatalf("恢复不存在的容器不该动名单，实际 %v / %v", got, changed)
+	}
+}
+
+// 保存别的设置时不能把永久排除名单抹掉。
+func TestExcludedContainersSurviveSettingsSave(t *testing.T) {
+	s, _ := newSettingsServer(t)
+	set := s.LoadSettings()
+	set.ExcludedContainers = []string{"fmussic-sources"}
+	if err := s.saveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+
+	var in model.Settings
+	in.ScanInterval = 60
+	before := s.LoadSettings()
+	if in.ExcludedContainers == nil {
+		in.ExcludedContainers = before.ExcludedContainers
+	}
+	if err := s.saveSettings(in); err != nil {
+		t.Fatal(err)
+	}
+	got := s.LoadSettings().ExcludedContainers
+	if len(got) != 1 || got[0] != "fmussic-sources" {
+		t.Fatalf("排除名单不该被一次无关的设置保存清掉，实际 %v", got)
+	}
+}
+
+// 删除监控记录必须把容器名写进排除名单，恢复接口则把它摘掉。
+// 只测辅助函数不够 —— 真正容易写错的是 handler 里「先存名单再删记录」的顺序。
+func TestRemoveMonitorPersistsExclusion(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s := &Server{
+		st:  st,
+		cfg: &config.Config{},
+		sc:  scanner.New(nil, nil, st, scanner.Options{}, slog.New(slog.NewTextHandler(io.Discard, nil))),
+	}
+	id, err := st.UpsertImage(&model.Image{
+		Reference:     "fmussic-sources:latest",
+		ContainerID:   "c1",
+		ContainerName: "fmussic-sources",
+		Origin:        model.OriginContainer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/images/"+strconv.FormatInt(id, 10), nil)
+	req.SetPathValue("id", strconv.FormatInt(id, 10))
+	rec := httptest.NewRecorder()
+	s.handleDeleteImage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("删除失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	got := s.LoadSettings().ExcludedContainers
+	if len(got) != 1 || got[0] != "fmussic-sources" {
+		t.Fatalf("删除后应写入排除名单，实际 %v", got)
+	}
+	if _, err := st.GetImage(id); err == nil {
+		t.Fatal("监控记录应已删除")
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/images/restore", strings.NewReader(`{"name":"fmussic-sources"}`))
+	rec = httptest.NewRecorder()
+	s.handleRestoreContainer(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("恢复失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := s.LoadSettings().ExcludedContainers; len(got) != 0 {
+		t.Fatalf("恢复后排除名单应为空，实际 %v", got)
 	}
 }

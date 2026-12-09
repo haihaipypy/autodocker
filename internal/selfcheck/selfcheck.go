@@ -823,12 +823,12 @@ func guides(latest string) []Guide {
 	return []Guide{
 		{
 			Key:   FormFnos,
-			Title: "飞牛应用包",
-			Hint:  "装的是 .fpk，走应用中心升级。",
+			Title: "飞牛应用中心",
+			Hint:  "应用已上架飞牛官方应用中心，在应用中心升级。",
 			Steps: []Step{
-				{Text: "在 Release 页下载 Autodocker.fpk。x86 机型直接可用；ARM 机型需要在仓库目录执行 ./build-fpk.sh arm64 自己打一个。"},
-				{Text: "飞牛桌面 → 应用中心 → 右上角「手动安装」，选中下载好的 Autodocker.fpk；也可以在 NAS 终端直接装：", Cmd: "appcenter-cli install-fpk Autodocker.fpk"},
-				{Text: "安装完成后应用会自动重启。刷新本页，设置页最下面「关于」里的版本号变成 " + to + " 就完成了。"},
+				{Text: "飞牛桌面 → 应用中心 → 搜索「Docker 更新助手」。"},
+				{Text: "在结果里点「更新」（没装过就点「安装」），升级会保留数据库与配置，不用卸载重装。"},
+				{Text: "更新完成后刷新本页，设置页最下面「关于」里的版本号变成 " + to + " 就完成了。"},
 			},
 		},
 		{

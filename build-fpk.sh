@@ -44,6 +44,9 @@ FNPACK="${FNPACK:-}"
 if [ -z "$FNPACK" ]; then
     if command -v fnpack >/dev/null 2>&1; then
         FNPACK=fnpack
+    elif [ -x /c/Users/akira/.workbuddy/binaries/fnpack/fnpack-1.3.4.exe ]; then
+        # 1.3.4 起支持 cert import 与签名打包，旧版只能出 --nosign 的调试包。
+        FNPACK=/c/Users/akira/.workbuddy/binaries/fnpack/fnpack-1.3.4.exe
     else
         FNPACK=/c/Users/akira/.workbuddy/binaries/fnpack/fnpack.exe
     fi

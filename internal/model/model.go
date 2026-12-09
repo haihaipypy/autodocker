@@ -459,6 +459,13 @@ type Settings struct {
 	RollbackOnFailure bool `json:"rollback_on_failure"` //
 	KeepOldContainer  bool `json:"keep_old_container"`  //
 
+	// ExcludedContainers 是「移除监控」永久排除的容器名。
+	//
+	// 这里必须存容器名而不是监控记录 ID：删除记录后下一轮巡检会按当前容器
+	// 重新建一条，ID 是新的；只有名字能跨巡检、重建和版本升级稳定认人。
+	// 精确匹配，不做前缀 —— 排除 foo 不该顺手把 foobar 也藏了。
+	ExcludedContainers []string `json:"excluded_containers"`
+
 	// PruneOldImage 更新确认成功后删掉被替换下来的旧镜像。
 	//
 	// 用指针是为了区分「老库没有这个字段」与「用户显式关掉」：

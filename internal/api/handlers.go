@@ -442,11 +442,93 @@ func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	img, err := s.st.GetImage(id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, "读取监控项失败: "+err.Error())
+		return
+	}
+	// 「移除监控」是永久排除：先把容器名记进设置再删记录。
+	// 顺序不能反 —— 先删记录再写设置，中间任何一步失败都会让下一轮巡检把它加回来，
+	// 用户看到的是「点了没用」。纯远端监控项没有容器名，删掉就是全部。
+	if img != nil && img.Origin == model.OriginContainer && strings.TrimSpace(img.ContainerName) != "" {
+		set := s.LoadSettings()
+		next, changed := addExcludedContainer(set.ExcludedContainers, img.ContainerName)
+		if changed {
+			set.ExcludedContainers = next
+			if err := s.saveSettings(set); err != nil {
+				writeErr(w, http.StatusInternalServerError, "保存排除名单失败: "+err.Error())
+				return
+			}
+			s.applyScannerOptions(set)
+		}
+	}
 	if err := s.st.DeleteImage(id); err != nil {
 		writeErr(w, http.StatusInternalServerError, "删除失败: "+err.Error())
 		return
 	}
 	writeOK(w, map[string]any{"deleted": id})
+}
+
+// addExcludedContainer 把容器名加进排除名单。名字首尾空格要先规整 ——
+// Docker 容器名不会带空格，但用户可能从日志里复制粘贴。
+func addExcludedContainer(list []string, name string) ([]string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return list, false
+	}
+	for _, v := range list {
+		if strings.TrimSpace(v) == name {
+			return list, false
+		}
+	}
+	return append(list, name), true
+}
+
+// removeExcludedContainer 从排除名单里移除一个容器名，返回新列表与是否动过。
+func removeExcludedContainer(list []string, name string) ([]string, bool) {
+	name = strings.TrimSpace(name)
+	out := make([]string, 0, len(list))
+	changed := false
+	for _, v := range list {
+		if strings.TrimSpace(v) == name {
+			changed = true
+			continue
+		}
+		out = append(out, v)
+	}
+	if !changed {
+		return list, false
+	}
+	return out, true
+}
+
+type restoreContainerReq struct {
+	Name string `json:"name"`
+}
+
+// handleRestoreContainer 把容器重新纳入监控。
+//
+// 只从排除名单里删名字，不在这里重建监控记录：下一轮巡检自然会按当前容器状态
+// 重新登记。直接插一条空记录反而会带着 unknown 状态停在页面上，直到首次巡检。
+func (s *Server) handleRestoreContainer(w http.ResponseWriter, r *http.Request) {
+	var in restoreContainerReq
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误: "+err.Error())
+		return
+	}
+	set := s.LoadSettings()
+	next, changed := removeExcludedContainer(set.ExcludedContainers, in.Name)
+	if !changed {
+		writeOK(w, map[string]any{"restored": in.Name, "excluded_containers": set.ExcludedContainers})
+		return
+	}
+	set.ExcludedContainers = next
+	if err := s.saveSettings(set); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存设置失败: "+err.Error())
+		return
+	}
+	s.applyScannerOptions(set)
+	writeOK(w, map[string]any{"restored": strings.TrimSpace(in.Name), "excluded_containers": next})
 }
 
 type ignoreReq struct {
@@ -861,11 +943,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 
 	// 推送令牌由「生成 / 撤销」两个接口单独管理，设置页保存别的字段时不会带上它；
 	// 空值直接落库等于把令牌抹掉，所有调用方一起失效，且页面不会给任何提示。
-	if in.PushToken == "" {
-		in.PushToken = s.LoadSettings().PushToken
-	}
-
 	before := s.LoadSettings()
+	if in.PushToken == "" {
+		in.PushToken = before.PushToken
+	}
+	// 老客户端或脚本 PUT 设置时不会带排除名单，按 nil 落库等于把用户
+	// 已经排除的容器全部放回来。缺失即保留，显式空数组才是真的清空。
+	if in.ExcludedContainers == nil {
+		in.ExcludedContainers = before.ExcludedContainers
+	}
 	if err := s.saveSettings(in); err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存设置失败: "+err.Error())
 		return
@@ -1484,15 +1570,24 @@ func (s *Server) saveSettings(in model.Settings) error {
 	return s.st.SetSetting(settingsKey, string(buf))
 }
 
+// applyScannerOptions 只重设巡检配置，不动通知、更新器等其它组件。
+//
+// 「移除监控」需要立刻让巡检停手，但不能顺带把用户刚改到一半的渠道开关、
+// 更新开关重新下发一遍 —— 那会覆盖掉还没保存的表单状态。
+func (s *Server) applyScannerOptions(in model.Settings) {
+	s.sc.SetOptions(scanner.Options{
+		ExtraWatch:          s.cfg.Watch,
+		ExcludeContainers:   nil,
+		PermanentlyExcluded: append([]string(nil), in.ExcludedContainers...),
+		SelfContainer:       s.cfg.SelfContainer,
+		SelfContainerID:     s.cfg.SelfContainerID,
+		Concurrency:         4,
+	})
+}
+
 // ApplySettings 把设置推送到各组件，无需重启即可生效。
 func (s *Server) ApplySettings(in model.Settings) {
-	s.sc.SetOptions(scanner.Options{
-		ExtraWatch:        s.cfg.Watch,
-		ExcludeContainers: nil,
-		SelfContainer:     s.cfg.SelfContainer,
-		SelfContainerID:   s.cfg.SelfContainerID,
-		Concurrency:       4,
-	})
+	s.applyScannerOptions(in)
 	s.up.SetOptions(updater.Options{
 		PullTimeout:       s.cfg.PullTimeout,
 		StopTimeoutSec:    30,
