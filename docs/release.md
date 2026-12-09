@@ -19,13 +19,15 @@ Release 只发布源码与更新说明；飞牛用户从应用中心搜索「Doc
 | 位置 | 用途 |
 | --- | --- |
 | `version` | 飞牛应用中心显示的版本 |
-| `changelog` | 更新说明，**单行**，最新的写在最前，旧的往后接 |
+| `changelog` | 更新说明，**单行，只写本版本** |
 | `platform` / `resource` 等 | 与版本无关，一般不动 |
 
-`changelog` 是单行字符串，写法是在同一行里按版本倒序拼接：
+`changelog` 是单行字符串，**只写当前这一个版本**用户能感知的变化：
+飞牛应用中心「版本说明」会把整行原样展示，历史版本全部堆在一起会撑成长篇，
+旧版本说明不需要在这里重复。发版前把上一版的内容整行替换掉，不要往后接：
 
 ```
-changelog = 1.2.3 本次…；1.2.2 图标去掉白色底…；1.2.1 界面重做…
+changelog = 本次版本更新内容……（只此一版）
 ```
 
 同时把 README 与 docs 里出现的旧版本号（镜像标签示例等）一并更新。
@@ -41,22 +43,32 @@ node --check web/app.js
 
 ## 三、打飞牛应用包（仅上架应用中心时用）
 
+一个 `.fpk` 只能声明一种架构（`manifest` 的 `platform` 是 `x86` 或 `arm`），
+所以要给两种机型各打一个包，作为**同一个应用、同一个版本**的两次提交一起上传；
+应用中心会按设备架构自动分发。包里的二进制是 Go 交叉编译的，不能把 `platform` 写成 `all`。
+
+脚本每次都输出项目根目录的 `Autodocker.fpk`，**打完一个必须立刻改名**，否则第二个会覆盖第一个：
+
 ```bash
-rm -f fnos/app/bin/autodocker      # 必做，见下方说明
-./build-fpk.sh                     # x86
-./build-fpk.sh arm64               # ARM
+./build-fpk.sh                                          # x86（脚本内已删旧二进制）
+mv Autodocker.fpk dist/Autodocker-x86-<版本>.fpk
+./build-fpk.sh arm64                                    # ARM
+mv Autodocker.fpk dist/Autodocker-arm-<版本>.fpk
+sed -i 's/^platform .*$/platform              = x86/' fnos/manifest   # 脚本会改成 arm，记得还原
 ```
 
 > **编译前先删旧二进制。** `go build -o` 在目标文件已存在且 build ID 相同时会跳过写入，
-> 结果打出来的包还是上一版的程序。
+> 结果打出来的包还是上一版的程序。脚本开头已做这一步，手动另起构建时才需要自己删。
 
-产物是项目根目录的 `Autodocker.fpk`。解包核对一遍：
+两个包都解包核对一遍，确认 `manifest` 的 `platform` 与包内二进制架构一致：
 
 ```bash
-tar -tzf Autodocker.fpk | head -30
+tar -tzf dist/Autodocker-x86-<版本>.fpk | head -30
+# manifest 里 platform = x86，app.tgz 内 autodocker 是 x86_64
+# ARM 包对应 platform = arm，二进制是 aarch64
 ```
 
-`.fpk` **不进 git**（体积 6 MB 左右），上传到飞牛开发者中心；不放进 GitHub Release。
+`.fpk` **不进 git**（每个 6 MB 左右），上传到飞牛开发者中心；不放进 GitHub Release。
 
 > 签名包用 `FNPACK=/c/Users/akira/.workbuddy/binaries/fnpack/fnpack-1.3.4.exe ./build-fpk.sh`
 > 打（默认脚本会自动选这个支持 `cert` 的版本），证书提前用
@@ -141,7 +153,7 @@ Release 说明按「新增 / 改进 / 修复」三段写，把 `manifest` 的 ch
 
 - [ ] `fnos/manifest` 的 `version` 与即将打的 tag 一致
 - [ ] `changelog` 已加本次条目，写的是用户能感知的变化
-- [ ] 上架飞牛应用中心时：删过 `fnos/app/bin/autodocker` 再用签名 fnpack 打包
+- [ ] 上架飞牛应用中心时：x86 与 ARM 两个签名包都打了，文件名带架构与版本，解包核对过 `platform` 与二进制架构
 - [ ] `go test ./...` 与 `go vet ./...` 通过
 - [ ] main 推送后 Actions 通过
 - [ ] tag 推送后双架构镜像在 **Docker Hub 与 GHCR** 都出现，且 `latest` 已移动
