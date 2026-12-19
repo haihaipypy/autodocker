@@ -206,7 +206,7 @@ Agent 在每次上报里带一段最近 200 行的环形缓冲，Hub 的节点�
 - 只装在信任的机器上；
 - 令牌单节点绑定、可单独吊销；
 - Agent 只认 `scan` / `update` / `ignore` / `snooze` / `mode` / `self_upgrade` 六条指令，**没有任何「执行任意命令」的入口**；
-- Hub 侧建议开 `ADMIN_PASSWORD` 并且只在 TLS 后面暴露。
+- Hub 侧必须设置 `ADMIN_PASSWORD` 并且只在 TLS 后面暴露。
 
 ## 五、Agent 自升级
 

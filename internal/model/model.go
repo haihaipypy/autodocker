@@ -14,6 +14,65 @@ const (
 	ModePinWatch DetectMode = "pin-watch"
 )
 
+// UpdateMode 容器的更新模式，按精确容器名逐个控制。
+//
+// 默认 notify（等价于没有目标记录）：发现新版照旧推卡片等用户确认。
+// auto 才是自动更新：巡检发现新版直接走更新链路，不问用户。
+type UpdateMode string
+
+const (
+	UpdateModeNotify UpdateMode = "notify"
+	UpdateModeAuto   UpdateMode = "auto"
+)
+
+// ContainerTarget 一个容器的更新模式设置。
+type ContainerTarget struct {
+	Name string     `json:"name"`
+	Mode UpdateMode `json:"mode"`
+}
+
+// AutoNotifyPolicy 自动更新完成后的通知策略（全局）。
+//
+// 无论选哪种，结果都写进「历史」；策略只决定要不要主动推送消息。
+// 失败始终单独推送，不受这个策略限制 —— 静默失败没人发现比刷屏更危险。
+type AutoNotifyPolicy string
+
+const (
+	AutoNotifyAlways AutoNotifyPolicy = "always" // 每次都通知
+	AutoNotifyNever  AutoNotifyPolicy = "never"  // 只写历史
+	AutoNotifyDaily  AutoNotifyPolicy = "daily"  // 每天汇总一条
+)
+
+// AutoNotifyTimeDefault 每日汇总的默认推送时刻。老库没有这个字段，
+// 保持升级前「每天 9 点后」的行为，用户不用重新设置。
+const AutoNotifyTimeDefault = "09:00"
+
+// NormalizeAutoNotifyTime 把设置值收敛成 24 小时制的 HH:MM。
+//
+// 空值来自老库；乱值来自手改库或旧客户端。两者都回落到默认值 ——
+// 让调度器拿到一个解析不出的时间去比较，结果会是「永远不推」，
+// 而且用户完全看不出原因。
+func NormalizeAutoNotifyTime(v string) string {
+	if len(v) != 5 || v[2] != ':' {
+		return AutoNotifyTimeDefault
+	}
+	h0, h1, m0, m1 := v[0], v[1], v[3], v[4]
+	if h0 < '0' || h0 > '2' || h1 < '0' || h1 > '9' ||
+		m0 < '0' || m0 > '5' || m1 < '0' || m1 > '9' {
+		return AutoNotifyTimeDefault
+	}
+	if (int(h0-'0')*10 + int(h1-'0')) > 23 {
+		return AutoNotifyTimeDefault
+	}
+	return v
+}
+
+// AutoNotifyMinutes 返回当天推送时刻距零点的分钟数，供调度器比较。
+func AutoNotifyMinutes(v string) int {
+	t := NormalizeAutoNotifyTime(v)
+	return (int(t[0]-'0')*10+int(t[1]-'0'))*60 + int(t[3]-'0')*10 + int(t[4]-'0')
+}
+
 // Status 镜像的当前判定状态。
 type Status string
 
@@ -567,4 +626,16 @@ type Settings struct {
 	// 写法沿用 gh-proxy 系约定：把完整地址直接接在前缀后面。
 	// 留空就用内置的公共加速清单；填了只走这一个，不再自动换。
 	SelfCheckMirror string `json:"selfcheck_mirror"`
+
+	// AutoNotifyPolicy 自动更新结果怎么通知：always / never / daily。
+	// 老库没有这个字段，LoadSettings 里默认 always（和手动更新的行为一致）。
+	AutoNotifyPolicy AutoNotifyPolicy `json:"auto_notify_policy"`
+
+	// AutoNotifyTime 「每天汇总一条」的推送时刻，24 小时制 HH:MM。
+	// 老库没有这个字段时回落到 09:00，和加这个选项之前的行为一致。
+	AutoNotifyTime string `json:"auto_notify_time"`
+
+	// ContainerTargets 每个容器的更新模式（notify / auto）。
+	// 与设置一起读写：页面一次保存就把目标列表整体提交。
+	ContainerTargets []ContainerTarget `json:"container_targets"`
 }

@@ -30,8 +30,7 @@ set_env() {
     chmod 600 "$ENV_FILE" 2>/dev/null
 }
 
-# 访问密码不在这里改：安装向导已不再收集，默认不启用登录。
-# 需要加一道门就在应用「设置」里填，保存即生效、连长连接之外的所有组件都会同步。
+# 访问密码不在这里改：首次打开页面会强制设置，之后在应用「设置」里修改，保存即生效。
 # 飞书凭据同理。
 if [ -n "${wizard_registry_mirror:-}" ]; then
     set_env REGISTRY_MIRROR "$wizard_registry_mirror"

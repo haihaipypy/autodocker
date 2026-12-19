@@ -75,6 +75,20 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if nerr != nil {
 		s.log.Warn("统计节点更新数失败", "err", nerr)
 	}
+	// 首页「待更新」区的卡片明细：本机那份前端自己有，节点这份得从库里带出来。
+	// 只取「可更新」两项、且只取由容器发现的那部分 —— 口径与 NodeUpdateTotals 完全一致，
+	// 否则角标说 2 个、卡片只画出 1 张，用户又要怀疑数字是错的。
+	nodePending := []model.NodeContainerView{}
+	if allNC, ncerr := s.st.ListAllNodeContainers(); ncerr != nil {
+		s.log.Warn("读取节点待更新明细失败", "err", ncerr)
+	} else {
+		for _, c := range allNC {
+			if c.Origin == model.OriginContainer &&
+				(c.Status == model.StatusUpdatePending || c.Status == model.StatusNewTag) {
+				nodePending = append(nodePending, c)
+			}
+		}
+	}
 	writeOK(w, map[string]any{
 		"total":            total,
 		"up_to_date":       byStatus[string(model.StatusUpToDate)],
@@ -84,6 +98,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		// 其中有多少来自节点 —— 否则用户点进容器页只数出本机那几个，会以为算错了。
 		"node_containers":   nodeContainers,
 		"node_update":       nodeUpdates,
+		"node_pending":      nodePending,
 		"unused_images":     unusedImages,
 		"unknown":           byStatus[string(model.StatusUnknown)],
 		"ignored":           byStatus[string(model.StatusIgnored)],
@@ -101,6 +116,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		// 两个渠道可能同时配好，顶栏要说清「哪些已连接、哪些连不上」，所以给列表。
 		"notify_channels": s.nt.ChannelStatuses(),
 		"auth_enabled":    s.AuthEnabled(),
+		// 首启标记：还没设账号密码时前端要把登录层切成设置界面。
+		// 这个接口在没密码时也被放行，否则页面根本拿不到信号。
+		"setup_required": !s.AuthEnabled(),
 	})
 }
 
@@ -161,6 +179,46 @@ func countUnusedImages(images []dockerx.Image, usedIDs map[string]bool) int {
 	return n
 }
 
+// splitContainerImageUsage 把容器占用的镜像按「仍在监控 / 已排除」分成两组。
+//
+// 镜像页只隐藏**只被已排除容器占用**的镜像：容器页点了「移除监控」，
+// 镜像页还挂着同一份镜像，用户会以为没排除干净。反过来，只要还有一个
+// 正常容器在用，这就是共用镜像，必须照常显示。
+// ID 来自 Docker，引用是容器里 ImageID 缺失时的兜底，两边都要收。
+func splitContainerImageUsage(containers []dockerx.Container, excluded []string) (excludedIDs, excludedRefs, activeIDs, activeRefs map[string]bool) {
+	excludedIDs = map[string]bool{}
+	excludedRefs = map[string]bool{}
+	activeIDs = map[string]bool{}
+	activeRefs = map[string]bool{}
+	names := map[string]bool{}
+	for _, name := range excluded {
+		if name = strings.TrimSpace(name); name != "" {
+			names[name] = true
+		}
+	}
+	for _, c := range containers {
+		ids, refs := activeIDs, activeRefs
+		if names[strings.TrimPrefix(c.Name, "/")] {
+			ids, refs = excludedIDs, excludedRefs
+		}
+		if c.ImageID != "" {
+			ids[c.ImageID] = true
+		}
+		if c.Image != "" {
+			refs[c.Image] = true
+		}
+	}
+	return
+}
+
+// onlyExcludedImage 判断一条镜像记录是否只被已排除容器占用。
+func onlyExcludedImage(id, ref string, exIDs, exRefs, acIDs, acRefs map[string]bool) bool {
+	if !exIDs[id] && !exRefs[ref] {
+		return false
+	}
+	return !acIDs[id] && !acRefs[ref]
+}
+
 // handleListContainers 容器列表：一条记录对应一个容器。
 func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request) {
 	imgs, err := s.st.ListImages(model.OriginContainer)
@@ -208,7 +266,8 @@ func (s *Server) collectLocalImages(ctx context.Context) ([]model.LocalImage, er
 	// 哪些镜像正被容器使用 —— 既决定「使用中 / 未使用」，也决定能不能删。
 	inUseID := map[string]bool{}
 	usedBy := map[string][]string{}
-	if containers, cerr := s.dk.ListContainers(ctx); cerr == nil {
+	containers, cerr := s.dk.ListContainers(ctx)
+	if cerr == nil {
 		for _, c := range containers {
 			if c.ImageID != "" {
 				inUseID[c.ImageID] = true
@@ -219,6 +278,22 @@ func (s *Server) collectLocalImages(ctx context.Context) ([]model.LocalImage, er
 		}
 	} else {
 		s.log.Warn("列举容器失败，镜像的使用状态可能不准", "err", cerr)
+	}
+
+	// 「移除监控」只把容器从容器页拿掉还不够：镜像页直接列 Docker 里的镜像，
+	// 那份镜像还在，用户会以为没排除干净。这里按容器名分出「只被已排除容器
+	// 占用」的镜像，整行隐藏；但别的容器还在用的共用镜像、以及用户手动配的
+	// 远端盯梢项都要保留。
+	excludedIDs, excludedRefs, activeIDs, activeRefs := splitContainerImageUsage(containers, s.LoadSettings().ExcludedContainers)
+	for _, raw := range s.cfg.Watch {
+		if raw = strings.TrimSpace(raw); raw != "" {
+			activeRefs[raw] = true
+		}
+	}
+	for i := range records {
+		if records[i].Origin == model.OriginWatch {
+			activeRefs[records[i].Reference] = true
+		}
 	}
 
 	out := []model.LocalImage{}
@@ -236,6 +311,9 @@ func (s *Server) collectLocalImages(ctx context.Context) ([]model.LocalImage, er
 			tags = []string{""}
 		}
 		for _, tag := range tags {
+			if onlyExcludedImage(img.ID, tag, excludedIDs, excludedRefs, activeIDs, activeRefs) {
+				continue
+			}
 			row := model.LocalImage{
 				ID: img.ID, Reference: tag,
 				SizeBytes: img.Size, Created: img.Created, Dangling: dangling,
@@ -271,6 +349,10 @@ func (s *Server) collectLocalImages(ctx context.Context) ([]model.LocalImage, er
 	for i := range records {
 		rec := &records[i]
 		if rec.Origin == model.OriginContainer || seen[rec.Reference] {
+			continue
+		}
+		// 远端盯梢项在上面已标记为「仍在监控」，不会被这里误藏。
+		if onlyExcludedImage(rec.ImageID, rec.Reference, excludedIDs, excludedRefs, activeIDs, activeRefs) {
 			continue
 		}
 		seen[rec.Reference] = true
@@ -583,6 +665,52 @@ func (s *Server) handleModeImage(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"id": id, "mode": mode, "override": in.Override})
 }
 
+// handleListUpdateModes 返回所有容器的更新模式（包括「全部手动」的空表）。
+func (s *Server) handleListUpdateModes(w http.ResponseWriter, r *http.Request) {
+	targets, err := s.st.ListContainerTargets()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取更新模式失败: "+err.Error())
+		return
+	}
+	// 必须转成带 json tag 的 model 结构：store 结构没有 tag，直接序列化会变成
+	// 大写 Name/Mode，前端按小写读会拿到 undefined，下一轮轮询就把模式全冲回手动。
+	out := make([]model.ContainerTarget, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, model.ContainerTarget{Name: t.Name, Mode: model.UpdateMode(t.Mode)})
+	}
+	writeOK(w, map[string]any{"targets": out})
+}
+
+type updateModeReq struct {
+	Mode string `json:"mode"`
+}
+
+// handleContainerUpdateMode 单独设置一个容器的更新模式，不必整份设置保存。
+func (s *Server) handleContainerUpdateMode(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "容器名不能为空")
+		return
+	}
+	var in updateModeReq
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误: "+err.Error())
+		return
+	}
+	mode := model.UpdateMode(in.Mode)
+	switch mode {
+	case model.UpdateModeAuto, model.UpdateModeNotify:
+	default:
+		writeErr(w, http.StatusBadRequest, "更新模式无效，只能是 auto 或 notify")
+		return
+	}
+	if err := s.st.SetContainerTarget(name, string(mode)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "更新失败: "+err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"name": name, "mode": mode})
+}
+
 type pullImageReq struct {
 	Reference string `json:"reference"`
 }
@@ -628,9 +756,14 @@ func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"task_id": taskID, "reference": key})
 }
 
+type removeLocalImageItem struct {
+	ID  string `json:"id"`  // 镜像 ID，用于判断是否被容器占用
+	Ref string `json:"ref"` // 完整的 repo:tag，删除时优先用：只摘这一个 tag，不动同 ID 的其他引用
+}
+
 type removeLocalImagesReq struct {
-	IDs   []string `json:"ids"`   // 镜像 ID（DELETE /images/{id} 用的那个）
-	Force bool     `json:"force"` // 强制：允许删除仍被容器占用的镜像
+	Items []removeLocalImageItem `json:"items"`
+	Force bool                   `json:"force"` // 强制：允许删除仍被容器占用的镜像
 }
 
 type removeLocalImageResult struct {
@@ -650,7 +783,7 @@ func (s *Server) handleRemoveLocalImages(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "请求体格式错误: "+err.Error())
 		return
 	}
-	if len(in.IDs) == 0 {
+	if len(in.Items) == 0 {
 		writeErr(w, http.StatusBadRequest, "没有要删除的镜像")
 		return
 	}
@@ -667,24 +800,40 @@ func (s *Server) handleRemoveLocalImages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	results := make([]removeLocalImageResult, 0, len(in.IDs))
+	results := make([]removeLocalImageResult, 0, len(in.Items))
 	removed := 0
-	for _, id := range in.IDs {
-		res := removeLocalImageResult{ID: id}
+	for _, it := range in.Items {
+		res := removeLocalImageResult{ID: it.ID}
+		// 删除目标优先用完整的 repo:tag：同一个 image ID 挂着多个 tag 时，
+		// 按 ID 删会被 Docker 以 409 "referenced in multiple repositories" 拒绝，
+		// 按引用删则只摘掉这一个 tag，其他引用和镜像层都不动。
+		// 悬空镜像没有 tag，只能退回按 ID 删。
+		target := it.Ref
+		if target == "" {
+			target = it.ID
+		}
 		switch {
-		case id == "":
-			res.Error = "镜像 ID 为空"
-		case inUse[id] && !in.Force:
-			// 这些镜像在容器列表里还能看到，用户应该去那边处理
+		case target == "":
+			res.Error = "镜像引用为空"
+		case inUse[it.ID] && !in.Force:
+			// 这些镜像在容器列表里还能看到，用户应该去那边处理。
+			// 占用判断按 image ID：容器用的是哪份层，跟挂了几个 tag 无关。
 			res.Error = "仍被容器使用，已跳过"
 		default:
-			if err := s.dk.RemoveImage(r.Context(), id, in.Force); err != nil {
+			if err := s.dk.RemoveImage(r.Context(), target, in.Force); err != nil {
 				res.Error = err.Error()
 				break
 			}
-			// 镜像没了，对应的监控记录也没必要留着
-			if derr := s.st.DeleteImageByImageID(id); derr != nil {
-				s.log.Warn("删除镜像记录失败", "id", id, "err", derr)
+			// 只删被摘掉的那条引用对应的监控记录：同 ID 的其他 tag 还在，
+			// 它们的记录要留着，否则页面上下一次巡检又对不上。
+			var derr error
+			if it.Ref != "" {
+				derr = s.st.DeleteImageByReference(it.Ref)
+			} else {
+				derr = s.st.DeleteImageByImageID(it.ID)
+			}
+			if derr != nil {
+				s.log.Warn("删除镜像记录失败", "id", it.ID, "ref", it.Ref, "err", derr)
 			}
 			res.OK = true
 			removed++
@@ -947,6 +1096,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if in.PushToken == "" {
 		in.PushToken = before.PushToken
 	}
+	// 访问密码不允许留空关闭登录：本应用挂载了 docker.sock，
+	// 无密码等于把宿主机最高权限敞开，飞牛应用审核也要求默认启用。
+	// 留空表示「不修改」，真要换密码就填新值。
+	if strings.TrimSpace(in.AdminPassword) == "" {
+		in.AdminPassword = before.AdminPassword
+	}
 	// 老客户端或脚本 PUT 设置时不会带排除名单，按 nil 落库等于把用户
 	// 已经排除的容器全部放回来。缺失即保留，显式空数组才是真的清空。
 	if in.ExcludedContainers == nil {
@@ -964,6 +1119,46 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		s.hub.BroadcastConfig()
 	}
 	writeOK(w, s.LoadSettings())
+}
+
+type setupReq struct {
+	User     string `json:"user"`
+	Password string `json:"password"`
+}
+
+// handleSetup 首启设置访问账号和密码。
+//
+// 没设密码时管理接口全被 withAuth 挡住，不能走 PUT /api/settings，
+// 所以单独开这个口子，且只在尚未设置时可用 —— 已设置后返回 409，
+// 不能让任何人通过它把已有密码覆盖掉。
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	if s.AuthEnabled() {
+		writeErr(w, http.StatusConflict, "访问账号和密码已设置")
+		return
+	}
+	var in setupReq
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误: "+err.Error())
+		return
+	}
+	user := strings.TrimSpace(in.User)
+	if user == "" {
+		user = "admin"
+	}
+	if len(in.Password) < 6 {
+		writeErr(w, http.StatusBadRequest, "密码至少 6 位")
+		return
+	}
+	settings := s.LoadSettings()
+	settings.AdminUser = user
+	settings.AdminPassword = in.Password
+	if err := s.saveSettings(settings); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存失败: "+err.Error())
+		return
+	}
+	// 只更新凭据，不顺带 ApplySettings —— 此时其它组件还是启动时的默认值。
+	s.setAuth(user, in.Password)
+	writeOK(w, map[string]any{"user": user, "setup_required": false})
 }
 
 // mirrorPlanChanged 判断这次保存有没有动到「节点该用哪个加速源」。
@@ -1433,6 +1628,11 @@ func (s *Server) LoadSettings() model.Settings {
 
 		// 代理与加速前缀默认留空 —— 留空就是直连，和这一版之前的行为一致。
 		// 国内机器连不上 GitHub 时由用户在设置页自己填，不预置任何第三方地址。
+
+		// 自动更新通知策略默认「每次通知」：老库没有这个字段，
+		// 当成不通知会让用户升级后不知道容器已经被自动重建过。
+		AutoNotifyPolicy: model.AutoNotifyAlways,
+		AutoNotifyTime:   model.AutoNotifyTimeDefault,
 	}
 	raw, ok, err := s.st.GetSetting(settingsKey)
 	if err == nil && ok && raw != "" {
@@ -1479,6 +1679,27 @@ func (s *Server) LoadSettings() model.Settings {
 	if out.PruneOldImage == nil {
 		on := true
 		out.PruneOldImage = &on
+	}
+
+	// 策略字段是后加的：老库解出来是空串，非法值（手改库或旧版本残留）
+	// 一律按「每次通知」处理，不能因为一个陌生值就把更新结果全静默掉。
+	if out.AutoNotifyPolicy != model.AutoNotifyAlways &&
+		out.AutoNotifyPolicy != model.AutoNotifyNever &&
+		out.AutoNotifyPolicy != model.AutoNotifyDaily {
+		out.AutoNotifyPolicy = model.AutoNotifyAlways
+	}
+	// 汇总时刻同理：老库空值给 09:00，乱值也别让调度器拿到解析不出的时间。
+	out.AutoNotifyTime = model.NormalizeAutoNotifyTime(out.AutoNotifyTime)
+	// 容器目标不在 settings JSON 里，单独一张表（节点快照会覆盖 images），
+	// 这里读出来一并返回，页面一次 GET 就能拿到全部状态。
+	if targets, err := s.st.ListContainerTargets(); err == nil {
+		out.ContainerTargets = make([]model.ContainerTarget, 0, len(targets))
+		for _, t := range targets {
+			out.ContainerTargets = append(out.ContainerTargets, model.ContainerTarget{
+				Name: t.Name,
+				Mode: model.UpdateMode(t.Mode),
+			})
+		}
 	}
 
 	return out
@@ -1563,6 +1784,22 @@ func wecomReady(s model.Settings) bool {
 }
 
 func (s *Server) saveSettings(in model.Settings) error {
+	// 容器目标单独一张表：不塞进 settings JSON，避免和别处写设置时互相覆盖。
+	// 传进来的 targets 为 nil 时表示「这次没带这个字段」（老客户端 PUT），
+	// 不能当成清空 —— 那会把用户设好的自动更新目标全抹掉。
+	if in.ContainerTargets != nil {
+		targets := make([]store.ContainerTarget, 0, len(in.ContainerTargets))
+		for _, t := range in.ContainerTargets {
+			targets = append(targets, store.ContainerTarget{Name: t.Name, Mode: string(t.Mode)})
+		}
+		if err := s.st.ReplaceContainerTargets(targets); err != nil {
+			return err
+		}
+		in.ContainerTargets = nil // JSON 里不重复存一份
+	} else {
+		// 保持 JSON 干净：老库里可能存过一份，这里统一不写。
+		in.ContainerTargets = nil
+	}
 	buf, err := json.Marshal(in)
 	if err != nil {
 		return err

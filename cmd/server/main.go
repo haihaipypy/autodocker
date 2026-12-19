@@ -15,6 +15,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	// 飞牛等精简容器里没有 /usr/share/zoneinfo，光设 TZ=Asia/Shanghai 依旧按 UTC 走，
+	// 每日汇总的「到点」会差 8 小时。把时区数据编进二进制，TZ 才真正生效。
+	_ "time/tzdata"
 
 	"github.com/haihaipypy/autodocker/internal/api"
 	"github.com/haihaipypy/autodocker/internal/config"
@@ -145,6 +148,8 @@ func run() error {
 		Concurrency:     4,
 	}, logger)
 	sc.SetNotifier(nt)
+	// 自动更新复用 notify 的排队/重建/回滚链路；没有它时自动目标退化为普通提醒。
+	sc.SetAutoUpdater(nt)
 
 	// 远程节点接入点。Hub 只收上报、下发指令，判定逻辑在 Agent 那边。
 	//
@@ -222,6 +227,10 @@ func run() error {
 		Logger:   logger,
 	})
 	settingsOwner.Store(srv)
+	// 自动更新的通知策略现读设置：页面改完立刻生效，不必重启。
+	nt.SetAutoNotifyPolicy(func() model.AutoNotifyPolicy {
+		return settingsOwner.Load().LoadSettings().AutoNotifyPolicy
+	})
 	// 以持久化设置为准（环境变量只作首次启动的初值）。
 	// 飞书凭据也走这里下发，所以长连接在应用了设置之后就已经就绪 ——
 	// 用户装完在网页里补填凭据时，保存动作会再次调用同一入口把它拉起来，
@@ -236,7 +245,7 @@ func run() error {
 		logger.Info("未启用访问密码，打开页面即可直接使用；请勿把端口暴露到公网")
 	}
 
-	go scheduler(ctx, sc, srv, logger)
+	go scheduler(ctx, sc, srv, nt, logger)
 
 	// 自检每天一次，开关读的是设置页里那一份（改了立即生效，不必重启）
 	go self.Loop(ctx, func() bool { return srv.LoadSettings().CheckUpdates })
@@ -273,16 +282,17 @@ func run() error {
 	return nil
 }
 
+// 开机后 Docker 服务、网络、镜像源往往还没就绪，立刻扫描再自动更新容易拉失败。
+// 首扫与定时扫描共用这个起点：扫描间隔设得再短（最小 30 秒）也绕不过延时。
+const startupScanDelay = 10 * time.Minute
+
 // scheduler 周期性触发扫描。用固定的短 tick 轮询「是否到点」，
 // 这样在页面修改扫描间隔后无需重启即可生效。
-func scheduler(ctx context.Context, sc *scanner.Scanner, srv *api.Server, logger *slog.Logger) {
-	go func() {
-		if _, err := sc.Scan(ctx, false); err != nil && !errors.Is(err, scanner.ErrScanRunning) {
-			logger.Warn("启动扫描失败", "err", err)
-		}
-	}()
+func scheduler(ctx context.Context, sc *scanner.Scanner, srv *api.Server, nt *notify.Service, logger *slog.Logger) {
+	startupAt := time.Now().Add(startupScanDelay)
+	last := startupAt
+	firstScan := true
 
-	last := time.Now()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -291,16 +301,34 @@ func scheduler(ctx context.Context, sc *scanner.Scanner, srv *api.Server, logger
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			interval := srv.LoadSettings().ScanInterval
-			if interval <= 0 {
+			settings := srv.LoadSettings()
+			// 到点后每一轮 tick 都交给通知层判断要不要推。去重由账本状态机负责，
+			// 不用内存里的「今天推过了」标记 —— 那种标记一重启就丢，到点那一刻
+			// 恰好没有更新就永久锁死当天。回执 / 汇总 / 补推都在那里统一处理。
+			// 这段与扫描无关，开机延时期间照常判断。
+			now := time.Now()
+			if settings.AutoNotifyPolicy == model.AutoNotifyDaily &&
+				now.Hour()*60+now.Minute() >= model.AutoNotifyMinutes(settings.AutoNotifyTime) {
+				nt.PushAutoDailySummary(ctx)
+			}
+			if now.Before(startupAt) {
 				continue
 			}
-			if time.Since(last) < time.Duration(interval)*time.Second {
-				continue
+			// 首扫到点就跑一次，之后才按扫描间隔；last 从 startupAt 起算，
+			// 保证「首扫」和「下一轮定时扫描」都不会落进开机延时窗口。
+			if !firstScan {
+				interval := settings.ScanInterval
+				if interval <= 0 {
+					continue
+				}
+				if time.Since(last) < time.Duration(interval)*time.Second {
+					continue
+				}
 			}
+			firstScan = false
 			last = time.Now()
 			if _, err := sc.Scan(ctx, false); err != nil && !errors.Is(err, scanner.ErrScanRunning) {
-				logger.Warn("定时扫描失败", "err", err)
+				logger.Warn("扫描失败", "err", err)
 			}
 		}
 	}

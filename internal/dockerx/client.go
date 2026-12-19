@@ -555,9 +555,13 @@ func (c *Client) PullImage(ctx context.Context, reference string, logf func(form
 	return nil
 }
 
-// RemoveImage 删除镜像。
-func (c *Client) RemoveImage(ctx context.Context, imageID string, force bool) error {
-	path := fmt.Sprintf("/images/%s?force=%d&noprune=0", url.PathEscape(imageID), b2i(force))
+// RemoveImage 删除镜像。imageRefOrID 可以是镜像 ID，也可以是完整的 repo:tag 引用。
+//
+// 优先传 repo:tag：同一个 image ID 挂着多个 tag 时（换加速源后新旧仓库指向
+// 同一份层），按 ID 删会被 Docker 以 409 "referenced in multiple repositories"
+// 拒绝，且 force 会把所有引用一起删掉；按引用删只摘掉这一个 tag。
+func (c *Client) RemoveImage(ctx context.Context, imageRefOrID string, force bool) error {
+	path := fmt.Sprintf("/images/%s?force=%d&noprune=0", url.PathEscape(imageRefOrID), b2i(force))
 	if err := c.doJSON(ctx, http.MethodDelete, path, nil, nil); err != nil {
 		return fmt.Errorf("删除镜像失败: %w", err)
 	}

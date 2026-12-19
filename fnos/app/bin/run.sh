@@ -27,6 +27,10 @@ export STATIC_DIR="${TRIM_APPDEST:-.}/www"
 export LOG_LEVEL="${LOG_LEVEL:-info}"
 export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"
 
+# 「每日汇总发送时间」按北京时间算。容器里往往没有 zoneinfo，
+# 二进制已内嵌 tzdata，这里把 TZ 定成默认时区；用户若在 config.env 里设过 TZ 则以其为准。
+export TZ="${TZ:-Asia/Shanghai}"
+
 BIN="${TRIM_APPDEST:-.}/bin/autodocker"
 if [ ! -x "$BIN" ]; then
     echo "未找到可执行文件：$BIN（可能打包时丢失了可执行位）" >&2

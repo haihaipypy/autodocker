@@ -77,6 +77,15 @@ type Notifier interface {
 	Notify(ctx context.Context, n *model.Notification) (string, error)
 }
 
+// AutoUpdater 自动更新能力的抽象。
+//
+// 由 notify.Service 实现：那边已经有排队、重建、健康检查、回滚、任务落库
+// 全套逻辑，scanner 只负责在巡检命中后按模式分流，不重复实现一遍更新。
+// 返回 error 时这条命中算「更新失败」，scanner 会照样记进历史并按策略通知。
+type AutoUpdater interface {
+	AutoUpdate(ctx context.Context, n *model.Notification) error
+}
+
 // Options 扫描配置。
 type Options struct {
 	ExtraWatch        []string // 额外的纯远端监控项
@@ -108,12 +117,13 @@ type Result struct {
 
 // Scanner 巡检器。
 type Scanner struct {
-	dk       *dockerx.Client
-	reg      *registry.Client
-	st       *store.Store
-	notifier Notifier
-	opt      Options
-	log      *slog.Logger
+	dk          *dockerx.Client
+	reg         *registry.Client
+	st          *store.Store
+	notifier    Notifier
+	autoUpdater AutoUpdater
+	opt         Options
+	log         *slog.Logger
 
 	mu       sync.Mutex
 	scanning bool
@@ -132,6 +142,13 @@ func (s *Scanner) SetNotifier(n Notifier) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.notifier = n
+}
+
+// SetAutoUpdater 注入自动更新实现（可为空，为空时自动目标退化为普通提醒）。
+func (s *Scanner) SetAutoUpdater(u AutoUpdater) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.autoUpdater = u
 }
 
 // SetOptions 热更新扫描配置。
@@ -228,9 +245,54 @@ func (s *Scanner) Scan(ctx context.Context, force bool) (*model.Scan, error) {
 	}
 	wg.Wait()
 
+	// 自动更新目标从通知队列里摘出来，串行执行。
+	//
+	// 两个约束：① 只有强制扫描不跑 —— 强扫要保留「重新广播」语义；
+	// 启动首扫照常跑：用户既然把容器设成自动更新，开机后发现新版本就该直接更新，
+	// 不能先推一张「是否更新」卡片让用户白点一次。② 检测已经把这一版的摘要查出来了，
+	// 自动目标千万不能再走 notifyHits —— 那会先推「有更新」卡片，紧接着容器就重建了，
+	// 用户点上去只会报「已是最新」。直接更新、不写 notified 标记，
+	// 失败时下一轮还能再试。
+	s.mu.Lock()
+	autoUpdater := s.autoUpdater
+	s.mu.Unlock()
+
+	manual := hits
+	if autoUpdater != nil && !force {
+		autoHits, rest := s.splitAutoHits(hits)
+		manual = rest
+		for _, h := range autoHits {
+			if !s.canAutoUpdate(h, targets) {
+				// 不适合自动更新（停着的容器、非本机容器等）就退回普通提醒。
+				manual = append(manual, h)
+				continue
+			}
+			n := &model.Notification{
+				ImageRef:      h.img.Reference,
+				ContainerID:   h.img.ContainerID,
+				ContainerName: h.img.ContainerName,
+				Kind:          h.kind,
+				LocalTag:      h.img.LocalTag,
+				LatestTag:     h.img.LatestTag,
+			}
+			if err := autoUpdater.AutoUpdate(ctx, n); err != nil {
+				s.log.Warn("自动更新失败", "container", h.img.ContainerName, "err", err)
+			}
+			// 重建会换容器 ID：库里这条记录的 container_id 已被 UpdateImageAfterRebuild
+			// 改成新 ID，但 live 还是扫描开始时收集的旧 ID —— 末尾的 DeleteImagesMissing
+			// 会把刚更新的容器当成「已消失」删掉，要等下次扫描才回来。
+			// 按容器名查回最新记录，把新 ID 补进 live。失败回滚同理（回滚也重建）。
+			if img, ierr := s.st.FindImageByContainerName(h.img.ContainerName); ierr == nil && img.ContainerID != "" {
+				live = append(live, img.ContainerID)
+			} else if ierr != nil {
+				s.log.Warn("补录重建后的容器 ID 失败", "container", h.img.ContainerName, "err", ierr)
+			}
+		}
+	}
+
 	// 通知必须在整轮容器扫完之后再发：同一 compose 项目里的服务是一起发版的，
 	// 边扫边发就是一次弹 6 条消息。收集起来按项目合并，一个项目只发一条。
-	notified := s.notifyHits(ctx, hits, force)
+	notified := s.notifyHits(ctx, manual, force)
 
 	// 镜像维度：本机存在但没有任何容器在用的镜像，加上 WATCH 的纯远端项。
 	// 这一步必须放在容器之后 —— 判断「某个镜像有没有被使用」要靠容器列表。
@@ -878,6 +940,46 @@ func (s *Scanner) notifyHits(ctx context.Context, hits []updateHit, force bool) 
 // notifyOne 单条提醒（镜像维度那种没有 compose 项目的项）。
 func (s *Scanner) notifyOne(ctx context.Context, img *model.Image, kind model.NotificationKind, force bool) bool {
 	return s.notifyHits(ctx, []updateHit{{img: img, kind: kind}}, force) > 0
+}
+
+// splitAutoHits 按每个容器的更新模式把命中分成自动与手动两拨。
+//
+// 只有显式设成 auto 的才算；没有记录的容器保持手动，升级后行为不变。
+// 查不到目标表时直接全退回手动 —— 宁可不自动，也不能因为读库失败乱重建。
+func (s *Scanner) splitAutoHits(hits []updateHit) (auto, manual []updateHit) {
+	targets, err := s.st.ListContainerTargets()
+	if err != nil {
+		s.log.Warn("读取容器更新模式失败，本轮全部按手动处理", "err", err)
+		return nil, hits
+	}
+	modes := make(map[string]model.UpdateMode, len(targets))
+	for _, t := range targets {
+		modes[t.Name] = model.UpdateMode(t.Mode)
+	}
+	for _, h := range hits {
+		if h.img.ContainerName != "" && modes[h.img.ContainerName] == model.UpdateModeAuto {
+			auto = append(auto, h)
+		} else {
+			manual = append(manual, h)
+		}
+	}
+	return auto, manual
+}
+
+// canAutoUpdate 再核一遍安全约束，不满足就退回手动提醒。
+//
+// 这里只看不额外发请求就能拿到的信息：容器必须还在跑、还在本机容器列表里。
+// 更细的约束（静态 IP、自定义网络等）由 updater 侧已有的保真与回滚逻辑兜住。
+func (s *Scanner) canAutoUpdate(h updateHit, containers []dockerx.Container) bool {
+	if h.img.ContainerID == "" || h.img.ContainerName == "" {
+		return false // 没有关联容器，更新链路本来就走不通
+	}
+	for _, c := range containers {
+		if c.ID == h.img.ContainerID && c.Name == h.img.ContainerName {
+			return c.Running
+		}
+	}
+	return false
 }
 
 // groupHits 按 compose 项目分组，没有项目标签的容器各自一组。

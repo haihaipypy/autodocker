@@ -413,6 +413,7 @@ main { padding: 0; }
 .cell.col-tag.tag-wide { flex: 0 0 138px; }
 .cell.col-kind { flex: 0 0 92px; }
 .cell.col-mode { flex: 0 0 116px; }
+.cell.col-updmode { flex: 0 0 106px; }
 .cell.col-src { flex: 0 0 84px; }
 .cell.col-cost { flex: 0 0 92px; }
 .cell.col-time { flex: 0 0 152px; }
@@ -602,6 +603,8 @@ main { padding: 0; }
 }
 .ucard.ok { border-left-color: var(--ok-bar); }
 .ucard.bad { border-left-color: var(--chart-bad); }
+/* 远程节点的待更新卡片：左边框用中性色，和本机那根橙色区分开。 */
+.ucard.remote { border-left-color: var(--ink-3); }
 .uc-top { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; min-width: 0; flex-wrap: wrap; }
 .uc-top em {
   font-style: normal;
@@ -1085,7 +1088,8 @@ main { padding: 0; }
 .field > label { display: block; font-size: 13px; margin-bottom: 6px; }
 .field input[type="text"],
 .field input[type="password"],
-.field input[type="number"] {
+.field input[type="number"],
+.field input[type="time"] {
   width: 100%;
   max-width: 440px;
   height: 32px;
@@ -1103,6 +1107,7 @@ main { padding: 0; }
 .field input:focus { border-color: var(--btn-hover); box-shadow: 0 0 0 3px var(--seal-soft); }
 .field input.mono { font-family: var(--mono); font-size: 12.5px; }
 .field input.wide { max-width: 100%; }
+.field input[type="time"] { max-width: 160px; }
 .field input.short { max-width: 110px; }
 .field-hint { margin: 6px 0 0; font-size: 12px; color: var(--ink-3); line-height: 1.7; max-width: 620px; }
 .field-hint b { color: var(--ink-2); }
@@ -1152,6 +1157,17 @@ main { padding: 0; }
 .check input,
 .cb input { width: 15px; height: 15px; margin: 3px 0 0; flex: 0 0 auto; accent-color: var(--seal); }
 .cb small { display: block; font-size: 12px; color: var(--ink-3); margin-top: 3px; line-height: 1.65; }
+
+/* 自动更新通知策略的分段按钮 */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; }
+.seg-btn {
+  font-family: inherit; font-size: 12.5px; padding: 7px 14px;
+  border: 0; border-right: 1px solid var(--line); background: transparent;
+  color: var(--ink-2); cursor: pointer;
+}
+.seg-btn:last-child { border-right: 0; }
+.seg-btn:hover { background: var(--raise); }
+.seg-btn.on { background: var(--seal-soft); color: var(--seal); }
 
 /* 通知渠道选择器 */
 .channel-picker {
@@ -1739,6 +1755,7 @@ main { padding: 0; }
   .row { flex-wrap: wrap; gap: 8px; }
   .cell.col-tag,
   .cell.col-mode,
+  .cell.col-updmode,
   .cell.col-kind,
   .cell.col-src,
   .cell.col-cost,

@@ -175,6 +175,32 @@ func (s *Store) migrate() error {
 			value TEXT NOT NULL DEFAULT ''
 		)`,
 
+		// 每个容器的更新模式。独立于 images：节点快照每轮全量替换，
+		// 模式存那会被冲掉；容器还没进监控列表时也该能预设。
+		`CREATE TABLE IF NOT EXISTS container_targets (
+			name      TEXT PRIMARY KEY,
+			mode      TEXT NOT NULL DEFAULT 'notify',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		)`,
+
+		// 自动更新结果的流水，汇总按「上次通知到现在」取窗口。
+		// at 是 Unix 毫秒：字符串比较只在时区偏移一致时才等于时间序。
+		`CREATE TABLE IF NOT EXISTS auto_notify_events (
+			id     INTEGER PRIMARY KEY AUTOINCREMENT,
+			at     INTEGER NOT NULL DEFAULT 0,
+			detail TEXT    NOT NULL DEFAULT ''
+		)`,
+
+		// 2.3.x 早期按自然日聚合的去重账本，已被上面的流水表取代。
+		// 保留建表语句是为了老库升级时不清空用户数据，代码不再读写它。
+		`CREATE TABLE IF NOT EXISTS auto_notify_days (
+			day      TEXT PRIMARY KEY,
+			count    INTEGER NOT NULL DEFAULT 0,
+			detail   TEXT NOT NULL DEFAULT '',
+			notified INTEGER NOT NULL DEFAULT 0,
+			receipt  INTEGER NOT NULL DEFAULT 0
+		)`,
+
 		// 远程节点。token_hash 存 sha256，明文只在生成安装命令时展示一次。
 		`CREATE TABLE IF NOT EXISTS nodes (
 			id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -305,7 +331,36 @@ func (s *Store) addMissingColumns() error {
 	if err := s.addTaskColumns(); err != nil {
 		return err
 	}
+	if err := s.addAutoNotifyDayColumns(); err != nil {
+		return err
+	}
 	return s.addNotificationColumns()
+}
+
+// autoNotifyDayAddedColumns 是 2.3.6 起为每日汇总账本新增的列。
+//
+// receipt 与 notified 是两件事：receipt 记「到点回执已经发过了」（哪怕当天
+// 一条更新都没有），notified 记「有更新时那条汇总已经发过了」。分开记，
+// 才能做到到点必给回执、而当天稍后真有更新时再补推一条汇总。
+// 老库升上来缺这一列时，SELECT 会整条报 no such column，必须补上。
+var autoNotifyDayAddedColumns = []struct{ name, ddl string }{
+	{"receipt", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+func (s *Store) addAutoNotifyDayColumns() error {
+	have, err := s.tableColumns("auto_notify_days")
+	if err != nil {
+		return err
+	}
+	for _, col := range autoNotifyDayAddedColumns {
+		if have[col.name] {
+			continue
+		}
+		if _, err := s.db.Exec("ALTER TABLE auto_notify_days ADD COLUMN " + col.name + " " + col.ddl); err != nil {
+			return fmt.Errorf("补列 %s 失败: %w", col.name, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) addTaskColumns() error {

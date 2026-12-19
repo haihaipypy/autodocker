@@ -14,6 +14,9 @@ import (
 // ErrNotFound 记录不存在。
 var ErrNotFound = errors.New("记录不存在")
 
+// ErrInvalidMode 容器更新模式只能是 notify 或 auto。
+var ErrInvalidMode = errors.New("容器更新模式只能是 notify 或 auto")
+
 const imageCols = `id, reference, container_id, container_name, compose_project, compose_service, compose_deps,
 	origin, image_id, size_bytes,
 	image_created, dangling, local_digest, remote_digest,
@@ -459,6 +462,16 @@ func (s *Store) DeleteImage(id int64) error {
 // 由容器自身的生命周期管，不该被镜像删除顺手带走。
 func (s *Store) DeleteImageByImageID(imageID string) error {
 	_, err := s.db.Exec(`DELETE FROM images WHERE image_id = ? AND container_id = ''`, imageID)
+	return err
+}
+
+// DeleteImageByReference 删除某条镜像引用（repo:tag）对应的镜像维度监控记录。
+//
+// 与 DeleteImageByImageID 的区别：同一个 image ID 可能挂着多个 tag（换加速源后
+// 新旧两个仓库指向同一份层），删掉其中一条引用时，另一条的记录必须留着。
+// 限定 container_id = ” 的理由同上，不动容器维度的记录。
+func (s *Store) DeleteImageByReference(reference string) error {
+	_, err := s.db.Exec(`DELETE FROM images WHERE reference = ? AND container_id = ''`, reference)
 	return err
 }
 

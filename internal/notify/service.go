@@ -145,6 +145,11 @@ type Service struct {
 	remoteMu sync.RWMutex
 	remote   RemoteNodes
 
+	// 自动更新结果怎么通知。回调而不是存值：设置页保存后要立刻生效，
+	// 存一份副本就得记得处处同步 —— 之前渠道开关就栽在这上面。
+	autoPolicyMu sync.RWMutex
+	autoPolicy   func() model.AutoNotifyPolicy
+
 	// 合并提醒的「一键全更新」同一时刻只允许一个在跑。
 	//
 	// 底层更新器本来就是单飞的（本机一把锁、远端一台机器一个任务），
@@ -239,6 +244,27 @@ type RemoteNodes interface {
 	// （进程重启、事件帧丢了，或者旧版本留下的僵尸状态）。分不清的话，
 	// 那种卡片再点一次只会永远回「进行中」，用户没有任何办法收尾。
 	Busy(nodeID int64) bool
+}
+
+// SetAutoNotifyPolicy 注入「自动更新结果怎么通知」的读取回调。
+// 每次更新结束都现读，设置页改完立即生效，不必重启。
+func (s *Service) SetAutoNotifyPolicy(get func() model.AutoNotifyPolicy) {
+	s.autoPolicyMu.Lock()
+	defer s.autoPolicyMu.Unlock()
+	s.autoPolicy = get
+}
+
+func (s *Service) getAutoNotifyPolicy() model.AutoNotifyPolicy {
+	s.autoPolicyMu.RLock()
+	get := s.autoPolicy
+	s.autoPolicyMu.RUnlock()
+	if get == nil {
+		return model.AutoNotifyAlways // 未注入时保持原有的提醒行为
+	}
+	if p := get(); p != "" {
+		return p
+	}
+	return model.AutoNotifyAlways
 }
 
 // SetRemoteNodes 注入远端更新能力。不注入时，带 node_id 的提醒只能看不能点。
@@ -1957,6 +1983,177 @@ func (s *Service) TriggerUpdate(n *model.Notification, triggeredBy string) (int6
 
 	go s.runUpdate(n, taskID, triggeredBy)
 	return taskID, nil
+}
+
+// AutoUpdate 执行一个自动更新目标，返回是否成功。
+//
+// 与 TriggerUpdate 的区别：
+//   - 同步阻塞到结束。调用方是巡检，必须等这一批自动目标跑完再决定通知，
+//     不能像卡片按钮那样丢个 goroutine 就返回。
+//   - 没有原通知卡片可回写，结果按全局策略推送（成功按策略、失败始终推）。
+//
+// 排队、重建、健康检查、回滚全部复用现有链路 —— 自动与手动走的是同一套
+// updater.Run，只是入口不同，否则两条路迟早跑出不一样的结果。
+func (s *Service) AutoUpdate(ctx context.Context, n *model.Notification) error {
+	taskID, err := s.createUpdateTask(n, "auto")
+	if err != nil {
+		// 同一容器已有任务在跑：这次跳过，写一行历史即可，不算失败刷屏。
+		s.log.Info("自动更新跳过", "container", n.ContainerName, "reason", err)
+		return err
+	}
+	err = s.executeUpdate(n, taskID, "auto")
+	s.notifyAutoResult(ctx, n, taskID, err)
+	return err
+}
+
+// notifyAutoResult 按策略推送自动更新结果。
+//
+// 成功：always 即时推；daily 累加到当天的汇总账本，当天首次由定时任务推一条，
+// never 只写历史。失败：无论选了哪种都单独推一条 —— 静默失败没人发现。
+func (s *Service) notifyAutoResult(ctx context.Context, n *model.Notification, taskID int64, err error) {
+	policy := s.getAutoNotifyPolicy()
+
+	if err != nil {
+		detail := err.Error()
+		if t, terr := s.st.GetTask(taskID); terr == nil && t.Status == model.TaskRolledBack {
+			detail = "新容器未通过健康检查，已自动回滚到原版本。原因：" + err.Error()
+		}
+		s.log.Warn("自动更新失败，推送告警", "container", n.ContainerName, "err", err)
+		pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if _, perr := s.Push(pushCtx, PushRequest{
+			Title: "自动更新失败：" + n.ContainerName,
+			Body:  detail,
+		}); perr != nil {
+			s.log.Warn("自动更新失败告警推送失败", "err", perr)
+		}
+		return
+	}
+
+	switch policy {
+	case model.AutoNotifyNever:
+		return
+	case model.AutoNotifyDaily:
+		// 明细只存内容，时刻由流水自己的 at 提供 —— 汇总要按窗口取，
+		// 不能把时间写死在文本里再靠字符串去比较。
+		line := fmt.Sprintf("%s：%s → %s，更新成功", n.ContainerName, n.LocalTag, n.LatestTag)
+		if n.LatestTag == "" {
+			line = fmt.Sprintf("%s：更新成功", n.ContainerName)
+		}
+		if e := s.st.AddAutoNotifyEvent(time.Now(), line); e != nil {
+			s.log.Warn("记录每日汇总失败", "err", e)
+		}
+		return
+	}
+
+	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	body := fmt.Sprintf("容器 %s 已自动更新，原有挂载、端口与网络配置保持不变。", n.ContainerName)
+	if _, perr := s.Push(pushCtx, PushRequest{
+		Title: "自动更新完成：" + n.ContainerName,
+		Body:  body,
+	}); perr != nil {
+		s.log.Warn("自动更新结果推送失败", "err", perr)
+	}
+}
+
+// 每日汇总的两个持久化标记，存在 settings 表里 ——
+// 进程重启不能丢，否则会重复推回执，或者漏掉一整个窗口的更新。
+const (
+	// settingAutoSummaryCursor 上一次推送（汇总或回执）的时刻，RFC3339。
+	// 它就是下一次统计窗口的起点：区间永远是「上次通知到现在」。
+	settingAutoSummaryCursor = "auto_summary_cursor"
+	// settingAutoSummarySentDay 最近一次推送所属的自然日（2006-01-02）。
+	// 「每天汇总一条」的硬边界：当天只要推过一条，后续更新一律并入次日窗口，
+	// 不再补推 —— 否则一天可能收到好几条，和「每天一条」的承诺不符。
+	settingAutoSummarySentDay = "auto_summary_sent_day"
+	// settingAutoSummarySentDayLegacy 2.3.8 及更早用的键名（当时只记空回执）。
+	// 升级时兼容读一次，避免老用户当天重复收到第二条。
+	settingAutoSummarySentDayLegacy = "auto_summary_receipt_day"
+)
+
+// summarySentDay 取最近一次推送的自然日，新键优先，兼容老键。
+func (s *Service) summarySentDay() string {
+	if v, ok, err := s.st.GetSetting(settingAutoSummarySentDay); err == nil && ok {
+		return v
+	}
+	v, _, _ := s.st.GetSetting(settingAutoSummarySentDayLegacy)
+	return v
+}
+
+// summaryCursor 取上次推送时刻。首次运行、值损坏或时钟回拨时退回 24 小时前。
+func (s *Service) summaryCursor(now time.Time) time.Time {
+	v, ok, err := s.st.GetSetting(settingAutoSummaryCursor)
+	if err == nil && ok {
+		if t, perr := time.Parse(time.RFC3339, v); perr == nil && t.Before(now) {
+			return t
+		}
+	}
+	return now.Add(-24 * time.Hour)
+}
+
+// dailyReportText 拼「自动更新日报」的标题与正文。
+//
+// 区间起点来自游标（上次通知时刻），终点是实际推送时刻，所以跨天的更新
+// 不会漏：昨天汇总之后、今天零点之前发生的那几条，会被下一个窗口收进来。
+func dailyReportText(now, since time.Time, details []string) (title, body string) {
+	window := fmt.Sprintf("统计区间：%s 至 %s（本机时间）",
+		since.Format("2006-01-02 15:04"), now.Format("2006-01-02 15:04"))
+	head := "自动更新日报 · " + now.Format("01-02 15:04")
+	if len(details) > 0 {
+		return fmt.Sprintf("%s（%d 项）", head, len(details)),
+			window + "\n" + strings.Join(details, "\n")
+	}
+	body = window + "\n本区间内没有容器被自动更新。"
+	return head, body
+}
+
+// PushAutoDailySummary 到点推送自动更新汇总。
+//
+// 由 scheduler 在到达设定时刻后的每一轮 tick 调用（每 30 秒一次）。
+// 窗口是「上次通知 → 现在」的滚动区间，不按自然日切 —— 按天切会把
+// 「昨天汇总之后、今天零点之前」的更新永久丢掉。
+//
+// 每天最多推一条，状态全在 settings 表里（游标 + 已推送日期），进程重启不丢：
+//   - 今天已经推过（汇总或空回执都算） → 什么都不做；当天后续的更新
+//     留在流水里，次日窗口一并收进来，所以不会漏，也不会一天多条
+//   - 窗口内有流水           → 推汇总，游标前移到本次时刻
+//   - 窗口内无流水且今天没推过 → 推空回执（确认定时任务在跑），游标同样前移
+func (s *Service) PushAutoDailySummary(ctx context.Context) {
+	if s.getAutoNotifyPolicy() != model.AutoNotifyDaily {
+		return
+	}
+	now := time.Now()
+	if s.summarySentDay() == now.Format("2006-01-02") {
+		return
+	}
+	since := s.summaryCursor(now)
+	events, err := s.st.ListAutoNotifyEvents(since)
+	if err != nil {
+		s.log.Warn("读取自动更新流水失败", "err", err)
+		return
+	}
+
+	details := make([]string, 0, len(events))
+	for _, e := range events {
+		details = append(details, e.At.Format("01-02 15:04")+" "+e.Detail)
+	}
+	title, body := dailyReportText(now, since, details)
+
+	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, perr := s.Push(pushCtx, PushRequest{Title: title, Body: body}); perr != nil {
+		s.log.Warn("每日汇总推送失败", "err", perr)
+		return
+	}
+	// 只有推送成功才前移游标：没发出去的消息不能记成已覆盖，
+	// 否则那一段时间的更新就再也没机会出现在任何一条汇总里。
+	if err := s.st.SetSetting(settingAutoSummaryCursor, now.Format(time.RFC3339)); err != nil {
+		s.log.Warn("记录每日汇总游标失败", "err", err)
+	}
+	if err := s.st.SetSetting(settingAutoSummarySentDay, now.Format("2006-01-02")); err != nil {
+		s.log.Warn("记录每日汇总推送日期失败", "err", err)
+	}
 }
 
 // createUpdateTask 做可行性检查并落一条任务，不启动执行。

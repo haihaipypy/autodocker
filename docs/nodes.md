@@ -50,10 +50,9 @@ curl -fsSL http://192.168.2.10:17799/api/agent/install.sh | sh -s -- --token=xxx
 前两种不把端口直接摊在公网上，优先考虑。用隧道时走 HTTPS（Cloudflare Tunnel 默认就是），
 别用明文 http 传 Agent 令牌。
 
-> **⚠️ 只要这个服务的端口离开内网，就必须先在「设置」里设好访问密码。**
-> AutoDocker 挂着 `/var/run/docker.sock`，权限等同于宿主机的 root。密码留空又暴露在公网，
-> 等于把整台机器交出去。远程节点是同一套风险的另一面：目标机上的 Agent 同样能重建那台
-> 机器的容器，节点令牌也要当密码对待。
+> **⚠️ 访问密码必须设置，且不要把端口暴露到公网。**
+> AutoDocker 挂着 `/var/run/docker.sock`，权限等同于宿主机的 root。远程节点是同一套风险的
+> 另一面：目标机上的 Agent 同样能重建那台机器的容器，节点令牌也要当密码对待。
 
 ### 用反代时
 

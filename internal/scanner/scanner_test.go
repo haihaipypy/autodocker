@@ -583,3 +583,58 @@ func TestPermanentExcludeIsExact(t *testing.T) {
 		t.Error("精确匹配不该按前缀把别的容器也排除")
 	}
 }
+
+// 自动更新分流：只有显式设成 auto 的容器才从通知队列里摘出来。
+// 没设过的、设成 notify 的、没有容器名的（镜像维度）都必须照旧发提醒 ——
+// 升级上来默认全手动，绝不能因为读不到目标表就悄悄开始重建容器。
+func TestSplitAutoHits(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "split.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.SetContainerTarget("web", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	sc := &Scanner{st: st, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	hits := []updateHit{
+		{img: &model.Image{ContainerName: "web", ContainerID: "c1"}},
+		{img: &model.Image{ContainerName: "db", ContainerID: "c2"}},
+		{img: &model.Image{ContainerName: "cache", ContainerID: "c3"}},
+		{img: &model.Image{ContainerName: "local-only"}}, // 没有容器，镜像维度
+	}
+	if err := st.SetContainerTarget("cache", "notify"); err != nil {
+		t.Fatal(err)
+	}
+	auto, manual := sc.splitAutoHits(hits)
+	if len(auto) != 1 || auto[0].img.ContainerName != "web" {
+		t.Fatalf("只有 web 该自动更新，实际 %+v", auto)
+	}
+	if len(manual) != 3 {
+		t.Fatalf("其余 3 条该手动，实际 %+v", manual)
+	}
+}
+
+// 只有还在运行、还在本机列表里的容器才能自动更新。
+// 停着的容器重建后状态会变（比如原本手动停止的被拉起来），必须退回人工确认。
+func TestCanAutoUpdateRequiresRunningLocalContainer(t *testing.T) {
+	s := &Scanner{}
+	h := updateHit{img: &model.Image{ContainerID: "c1", ContainerName: "web"}}
+	list := []dockerx.Container{{ID: "c1", Name: "web", Running: true}}
+	if !s.canAutoUpdate(h, list) {
+		t.Fatal("运行中容器应可自动更新")
+	}
+	list[0].Running = false
+	if s.canAutoUpdate(h, list) {
+		t.Fatal("已停止容器不该自动更新")
+	}
+	list[0].Running = true
+	list[0].Name = "other"
+	if s.canAutoUpdate(h, list) {
+		t.Fatal("名字对不上时不该自动更新")
+	}
+	h.img.ContainerID = ""
+	if s.canAutoUpdate(h, list) {
+		t.Fatal("没有容器编号时不该自动更新")
+	}
+}

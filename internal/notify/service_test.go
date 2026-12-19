@@ -455,3 +455,84 @@ func TestPushMessageLayout(t *testing.T) {
 		t.Errorf("没有标题时不该带 ###，得到 %q", got)
 	}
 }
+
+// 每日汇总的第一道门：非 daily 策略必须直接返回，连账本都不碰。
+// 用 nil store 放大这一点 —— 一旦有人把策略判断挪到读库之后，这里立刻 panic。
+func TestPushAutoDailySummarySkipsWhenNotDaily(t *testing.T) {
+	for _, policy := range []model.AutoNotifyPolicy{
+		model.AutoNotifyAlways, model.AutoNotifyNever, "",
+	} {
+		s := &Service{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		s.SetAutoNotifyPolicy(func() model.AutoNotifyPolicy { return policy })
+		// st 为 nil：只要真的往下走到读账本就会 panic。
+		s.PushAutoDailySummary(context.Background())
+	}
+}
+
+// 日报文案必须把「哪一天」「从几点到几点」写死，别让用户自己猜时间；
+// 但无更新的空回执不写统计口径说明，保持简洁。
+func TestDailyReportTextStatesWindowAndScope(t *testing.T) {
+	now := time.Date(2026, 12, 10, 9, 5, 37, 0, time.Local)
+
+	// 首次运行退回 24 小时前，区间两端都要带完整日期：跨天时只写时间看不懂。
+	title, body := dailyReportText(now, now.Add(-24*time.Hour), nil)
+	if !strings.Contains(title, "12-10 09:05") {
+		t.Errorf("空回执标题应带推送时刻，实际 %q", title)
+	}
+	for _, want := range []string{
+		"2026-12-09 09:05 至 2026-12-10 09:05",
+		"本区间内没有容器被自动更新",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("空回执正文缺少 %q，实际:\n%s", want, body)
+		}
+	}
+	// 空回执不写口径说明：一句区间 + 一句「没有更新」就够，别把用户看不懂的
+	// 统计口径甩给他。有更新的分支不受影响。
+	for _, unwanted := range []string{"口径", "每天只在设定时刻推一条", "手动确认"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("空回执正文不该出现 %q，实际:\n%s", unwanted, body)
+		}
+	}
+	// 秒不该漏出来：区间只精确到分钟。
+	if strings.Contains(body, "09:05:37") {
+		t.Errorf("区间应只精确到分钟，实际:\n%s", body)
+	}
+
+	title, body = dailyReportText(now, now.Add(-time.Hour),
+		[]string{"12-10 08:30 web：1.2.3 → 1.2.4，更新成功"})
+	if !strings.Contains(title, "（1 项）") {
+		t.Errorf("汇总标题应带项数，实际 %q", title)
+	}
+	if !strings.HasPrefix(body, "统计区间：2026-12-10 08:05 至 2026-12-10 09:05") {
+		t.Errorf("汇总正文首行应是统计区间，实际:\n%s", body)
+	}
+	if !strings.Contains(body, "08:30 web：1.2.3 → 1.2.4") {
+		t.Errorf("汇总正文应带明细，实际:\n%s", body)
+	}
+}
+
+// 升级兼容：2.3.8 及更早写的是 auto_summary_receipt_day（只记空回执），
+// 新代码只认 auto_summary_sent_day 的话，老用户升级当天会再收到第二条。
+func TestSummarySentDayReadsLegacyKey(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "sent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s := &Service{st: st, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	if err := st.SetSetting(settingAutoSummarySentDayLegacy, "2026-12-10"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.summarySentDay(); got != "2026-12-10" {
+		t.Errorf("应能读到老键的值，实际 %q", got)
+	}
+
+	if err := st.SetSetting(settingAutoSummarySentDay, "2026-12-11"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.summarySentDay(); got != "2026-12-11" {
+		t.Errorf("新键应优先，实际 %q", got)
+	}
+}

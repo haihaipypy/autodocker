@@ -402,3 +402,50 @@ func TestBackfillNotifiedFromHistory(t *testing.T) {
 		t.Errorf("不该动到别的行")
 	}
 }
+
+// 换加速源后新旧仓库指向同一份层：按引用删掉其中一条，另一条必须留着。
+// 按 image ID 删会把两条一起带走，页面上下次巡检又对不上——这条测试钉住这个区别。
+func TestDeleteImageByReferenceKeepsOtherTagOnSameID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	const sharedID = "sha256:43e9a5407e63"
+	oldRef := "ghcr.nju.edu.cn/kid941005/hongguo-web:latest"
+	newRef := "ghcr.1ms.run/kid941005/hongguo-web:latest"
+	for _, ref := range []string{oldRef, newRef} {
+		if _, err := s.UpsertImage(&model.Image{
+			Reference: ref, ImageID: sharedID, Origin: model.OriginLocal,
+		}); err != nil {
+			t.Fatalf("写入 %s 失败: %v", ref, err)
+		}
+	}
+	// 容器维度的记录即使引用相同也不能被镜像删除带走。
+	if _, err := s.UpsertImage(&model.Image{
+		Reference: oldRef, ContainerID: "c1", ContainerName: "hongguo-web",
+		Origin: model.OriginContainer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.DeleteImageByReference(oldRef); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := s.ListImages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := map[string]int{}
+	for _, img := range all {
+		refs[img.Reference]++
+	}
+	if refs[oldRef] != 1 {
+		t.Errorf("容器维度那条旧引用应保留，得到 %d 条", refs[oldRef])
+	}
+	if refs[newRef] != 1 {
+		t.Errorf("同一 ID 的另一条引用应保留，得到 %d 条", refs[newRef])
+	}
+}

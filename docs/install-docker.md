@@ -23,8 +23,9 @@ docker run -d --name autodocker \
 
 > 默认用 Docker Hub。拉不动时换 GHCR：`ghcr.io/haihaipypy/autodocker:latest`，内容一致。
 
-**默认不设密码、不填通知凭据**，起来就能用。要设密码加一行 `-e ADMIN_PASSWORD='你的密码'`；
-要通知进「设置」页选渠道、填凭据（[飞书](feishu.md) / [Telegram](telegram.md)）。
+首次打开页面会要求设置访问账号和密码，未设置前不显示任何容器信息。
+也可以加一行 `-e ADMIN_PASSWORD='你的密码'` 预置密码。通知凭据进「设置」页选渠道填写
+（[飞书](feishu.md) / [Telegram](telegram.md)）。
 
 > 端口 **17777**。换端口要两处一起改：`-p 宿主机:容器内` 的两侧，以及 `-e PORT=`。
 
@@ -68,8 +69,8 @@ services:
       - SELF_CONTAINER=autodocker
 ```
 
-`ADMIN_PASSWORD` 与全部通知凭据（`FEISHU_*` / `TELEGRAM_*`）默认留空：不设密码即不启用登录，
-不填凭据就不推通知。在网页「设置」里补齐即可，环境变量只作首次启动的初值，数据库里的值优先。
+`ADMIN_PASSWORD` 留空时首次打开页面会强制设置，不填通知凭据就不推通知。
+在网页「设置」里补齐即可，环境变量只作首次启动的初值，数据库里的值优先。
 
 首次启动会扫描一次，并自动把本机所有带 tag 的镜像纳入监控。
 访问 `http://<IP>:17777`。
@@ -99,7 +100,7 @@ docker compose up -d --build
 
 | 变量 | 说明 |
 | --- | --- |
-| `ADMIN_PASSWORD` | 网页访问密码。**默认空 = 不启用登录**；挂了 docker.sock，要暴露到公网就一定设上。之后可在网页「设置」里改，数据库里的值优先 |
+| `ADMIN_PASSWORD` | 网页访问密码，**必须设置**。留空时首次打开页面会要求设置；之后可在网页「设置」里改，数据库里的值优先 |
 | `ADMIN_USER` | 登录用户名，默认 `admin` |
 | `SELF_CONTAINER` | 自己的容器名，用于阻止「更新自己」。默认 `autodocker`，改了容器名要同步改这里 |
 | `SCAN_INTERVAL` | 巡检间隔秒数，最小 30，`0` 表示只在手动点击时扫描 |

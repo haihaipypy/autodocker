@@ -7,6 +7,8 @@ const $ = (sel) => document.querySelector(sel);
 const state = {
   stats: null,
   containers: [],
+  // 容器名 → 更新模式（notify / auto）。没有记录的容器按手动处理。
+  updateModes: {},
   images: [],
   tasks: [],
   notifications: [],
@@ -71,6 +73,8 @@ let idleTicks = 0;
 let lastRunningOps = 0;
 // 登录层还挂着的时候不要打接口：会 401，还会弹一串没用的提示
 let uiReady = false;
+// 首启还没设访问密码时，登录层切成「设置账号密码」模式。
+let setupMode = false;
 
 function readAuth() {
   try { return localStorage.getItem(AUTH_KEY) || ''; } catch (_) { return ''; }
@@ -140,9 +144,20 @@ function b64(s) {
 }
 
 function showLogin(message) {
+  setupMode = false;
   const mask = $('#login');
   if (!mask) return;
   mask.hidden = false;
+
+  // 从首启设置切回普通登录时，把表单恢复成登录的样子。
+  const sub = $('#login-sub');
+  if (sub) sub.textContent = '请输入访问账号';
+  const confirmField = $('#login-confirm-field');
+  if (confirmField) confirmField.hidden = true;
+  const submit = $('#login-submit');
+  if (submit) submit.textContent = '登录';
+  const passInput = $('#login-pass');
+  if (passInput) passInput.autocomplete = 'current-password';
 
   const err = $('#login-error');
   if (message) {
@@ -166,6 +181,31 @@ function showLogin(message) {
 function hideLogin() {
   const mask = $('#login');
   if (mask) mask.hidden = true;
+}
+
+// 首启：还没设账号密码，把同一张登录卡改成设置界面。
+// 不另做一页是因为静态资源必须匿名可读，多一页就多一处要维护的登录态。
+function showSetup() {
+  setupMode = true;
+  const mask = $('#login');
+  if (!mask) return;
+  mask.hidden = false;
+
+  const sub = $('#login-sub');
+  if (sub) sub.textContent = '首次使用，请设置访问账号和密码';
+  const confirmField = $('#login-confirm-field');
+  if (confirmField) confirmField.hidden = false;
+  const submit = $('#login-submit');
+  if (submit) submit.textContent = '设置并进入';
+  const user = $('#login-user');
+  if (user) user.value = rememberedUser() || 'admin';
+  const pass = $('#login-pass');
+  if (pass) { pass.value = ''; pass.autocomplete = 'new-password'; }
+  const confirm = $('#login-confirm');
+  if (confirm) { confirm.value = ''; confirm.autocomplete = 'new-password'; }
+  const err = $('#login-error');
+  if (err) err.hidden = true;
+  setTimeout(() => { if (user) user.focus(); }, 30);
 }
 
 async function api(path, opts = {}) {
@@ -443,9 +483,13 @@ function renderHome() {
   const nodeOffline = Math.max(0, nodes.length - state.nodesOnline);
   const img = imageUsage();
 
-  // 待更新明细与检测失败明细都从容器列表里取：stats 只给个数，
-  // 而主页要写清「是哪几个」，否则用户还得点进容器页自己找。
-  const updList = containers.filter((c) => c.status === 'update_available' || c.status === 'new_version_tag');
+  // 待更新明细：本机那份从容器列表取，节点那份由 stats 一并带回来。
+  // 角标算的是「本机 + 节点」，卡片也必须覆盖同样范围 —— 只画本机的话，
+  // 角标说 2 个、下面只列 1 张，用户会以为少了一个。
+  const updList = containers.filter((c) => c.status === 'update_available' || c.status === 'new_version_tag')
+    .map((c) => ({ c, where: '本机' }));
+  const nodePending = s.node_pending || [];
+  nodePending.forEach((c) => updList.push({ c, where: c.node_name || '节点' }));
   const failList = containers.filter((c) => c.status === 'unknown' || c.status === 'check_error');
 
   // 「有几台机器要动手」：待更新项散在各台机器上，只数真的有事的那几台。
@@ -478,22 +522,21 @@ function renderHome() {
     (s.scanning ? ' · 正在巡检' : '');
 
   // 待更新卡片：最多 8 张，超出的用一句话收尾，别把主页铺成第二个容器页。
-  const updCards = updList.slice(0, 8).map((c) => {
+  // 每张卡片标清来自哪台机器 —— 本机和节点的容器名可能重名，不标来源分不清。
+  const updCards = updList.slice(0, 8).map(({ c, where }) => {
     const ver = c.latest_tag
       ? `${esc(c.local_tag || '—')} → <b>${esc(c.latest_tag)}</b>`
       : `${esc(c.local_tag || 'latest')} → <b>内容已更新</b>`;
-    return `<div class="ucard">
-      <div class="uc-top"><em>本机</em><span class="uc-ver">${ver}</span></div>
+    const ref = c.reference || c.image_ref || '';
+    return `<div class="ucard${where === '本机' ? '' : ' remote'}">
+      <div class="uc-top"><em>${esc(where)}</em><span class="uc-ver">${ver}</span></div>
       <div class="uc-name">${esc(c.container_name || '—')}</div>
-      <div class="uc-ref" title="${esc(c.reference || '')}">${esc(c.reference || '')}</div>
+      <div class="uc-ref" title="${esc(ref)}">${esc(ref)}</div>
     </div>`;
   }).join('');
-  // 卡片只画本机这几张：远程节点的待更新项主页上没有明细，
-  // 不说一句用户会以为「节点 1 个」也在下面这些卡片里。
-  const moreUpd = [
-    updList.length > 8 ? `本机还有 ${updList.length - 8} 个，到「容器」页看完整清单。` : '',
-    nodeUpd ? `另有 ${nodeUpd} 个在远程节点上，到「节点」页处理。` : '',
-  ].filter(Boolean).map((t) => `<p class="field-hint" style="margin-top:12px">${t}</p>`).join('');
+  const moreUpd = updList.length > 8
+    ? `<p class="field-hint" style="margin-top:12px">还有 ${updList.length - 8} 个待更新，本机到「容器」页、节点到「节点」页看完整清单。</p>`
+    : '';
 
   const failCards = failList.slice(0, 4).map((c) => `<div class="ucard bad">
       <div class="uc-top"><em>本机</em><span class="uc-ver err" title="${esc(c.last_error || '')}">${esc(shortErr(c.last_error || '没有拿到检测结果', 120))}</span></div>
@@ -645,7 +688,7 @@ function renderHome() {
     </div>
     ${updList.length
       ? `<div class="ugrid">${updCards}</div>`
-      : (nodeUpd ? '' : '<p class="field-hint" style="margin-top:14px">没有待更新的容器。</p>')}
+      : '<p class="field-hint" style="margin-top:14px">没有待更新的容器。</p>'}
     ${moreUpd}
 
     ${failList.length ? `<div class="blk-h"><h2>检测失败</h2><span class="cnt">${failC}</span></div>
@@ -787,6 +830,7 @@ function renderContainers() {
       (img.status === 'update_available' || img.status === 'new_version_tag');
     const err = img.status === 'unknown' ? (img.last_error || '') : '';
     const acked = ackIgnored(img);
+    const updMode = state.updateModes[img.container_name] || 'notify';
 
     // 「可用」列的含义是「仓库里有没有更高的版本号」，不是「能拉到什么」。
     // 三种情况要分开写，否则会让人以为没取到数：
@@ -814,6 +858,14 @@ function renderContainers() {
       <div class="cell col-tag">
         <div class="cell-sub">可用</div>
         ${avail}
+      </div>
+      <div class="cell col-updmode">
+        <div class="cell-sub">更新方式</div>
+        <select class="mode-select" data-update-mode="${esc(img.container_name)}"
+                title="自动：巡检发现新版本直接按原配置重建，不再推卡片等确认">
+          <option value="notify"${updMode === 'notify' ? ' selected' : ''}>手动确认</option>
+          <option value="auto"${updMode === 'auto' ? ' selected' : ''}>自动更新</option>
+        </select>
       </div>
       <div class="cell col-mode">
         <div class="cell-sub">检测模式</div>
@@ -881,6 +933,7 @@ function renderContainerDetail() {
 
   const st = STATUS[c.status] || { text: c.status || '未知', cls: 'muted' };
   const acked = ackIgnored(c);
+  const updMode = state.updateModes[c.container_name] || 'notify';
   const canUpdate = !!c.container_id &&
     (c.status === 'update_available' || c.status === 'new_version_tag');
   const pillCls = (st.cls === 'warn' || st.cls === 'danger') ? 'seal' : (st.cls === 'ok' ? 'ok' : 'muted');
@@ -899,6 +952,7 @@ function renderContainerDetail() {
       <div class="d-tagrow">
         <span class="pill ${pillCls}">${esc(st.text)}${acked ? ' · 本版本已放行' : ''}</span>
         <span class="pill">${esc(MODE[c.mode || 'auto'])}</span>
+        <span class="pill ${updMode === 'auto' ? 'seal' : ''}">${updMode === 'auto' ? '自动更新' : '手动确认'}</span>
         ${c.compose_project ? `<span class="pill">${esc(c.compose_project)}</span>` : ''}
       </div>
     </div>
@@ -914,6 +968,7 @@ function renderContainerDetail() {
 
     <div class="d-actions">
       ${canUpdate ? '<button class="btn fill wide" data-detail-act="update">立即更新</button>' : ''}
+      <button class="btn" data-detail-act="update-mode">${updMode === 'auto' ? '改为手动确认' : '改为自动更新'}</button>
       <button class="btn" data-detail-act="ignore">${c.ignored ? '恢复监控' : (acked ? '恢复本版本提醒' : '忽略')}</button>
       <button class="btn" data-detail-act="remove">移除监控</button>
     </div>
@@ -1002,10 +1057,10 @@ function renderImages() {
       : [];
 
     return `
-    <div class="row" data-imgid="${esc(img.id)}">
+    <div class="row" data-imgid="${esc(imageRowKey(img))}">
       <div class="cell col-pick">
-        <input type="checkbox" data-pick="${esc(img.id)}"
-               ${state.picked.has(img.id) ? 'checked' : ''}
+        <input type="checkbox" data-pick="${esc(imageRowKey(img))}"
+               ${state.picked.has(imageRowKey(img)) ? 'checked' : ''}
                ${canDelete ? '' : 'disabled'}
                title="${canDelete ? '选中后可批量删除' : (img.remote_only ? '纯远端监控项，本机没有可删的镜像' : '镜像正在被容器使用，不能删除')}">
       </div>
@@ -1032,6 +1087,13 @@ function renderImages() {
 function nodeTag(id, name) {
   if (!id) return '';
   return ` <span class="badge muted">${esc(name || '节点 ' + id)}</span>`;
+}
+
+// 更新来源：auto 是巡检里按容器模式自动触发的，其余照原样显示。
+function triggerLabel(by) {
+  if (!by) return '—';
+  if (by === 'auto') return '自动巡检';
+  return by;
 }
 
 function renderTasks() {
@@ -1063,7 +1125,7 @@ function renderTasks() {
         <div class="cell-sub">${esc(t.image_ref)}</div>
       </div>
       <div class="cell col-status center">${badge(TASK, t.status)}</div>
-      <div class="cell col-src"><div class="cell-main">${esc(t.triggered_by || '—')}</div></div>
+      <div class="cell col-src"><div class="cell-main">${esc(triggerLabel(t.triggered_by))}</div></div>
       <div class="cell col-cost"><div class="cell-main">${esc(fmtDuration(t.started_at, t.finished_at) || '—')}</div></div>
       <div class="cell col-time"><div class="cell-main">${esc(fmtTime(t.created_at))}</div></div>
     </div>
@@ -2648,6 +2710,35 @@ function renderSettings() {
       <p class="lead">重建容器时怎么判断新容器起来了、起不来怎么办、换下来的旧东西留不留。</p>
 
       <div class="field">
+        <label>自动更新的结果通知</label>
+        <div class="seg" role="group" aria-label="自动更新结果通知方式">
+          ${[
+            ['always', '每次通知'],
+            ['daily', '每天汇总一条'],
+            ['never', '不通知'],
+          ].map(([v, label]) => `<button type="button" class="seg-btn${(s.auto_notify_policy || 'always') === v ? ' on' : ''}" data-auto-notify="${v}">${label}</button>`).join('')}
+        </div>
+        <p class="field-hint">
+          在「容器」页把某个容器的「更新方式」改成自动后，巡检发现新版会直接按原配置重建，
+          不再推卡片等你确认。这里决定<b>自动更新完成后的结果</b>怎么告诉你：
+          「每天汇总一条」在下面指定的时间把<b>上次汇总之后到现在</b>的成功结果合成一条消息，
+          <b>每天只推这一条</b>；
+          「不通知」只写进「历史」。<b>无论选哪种，更新失败都会立即单独通知</b>。
+          每次更新（含自动触发）都会记进「历史」，并标注是谁触发的。
+        </p>
+      </div>
+
+      <div class="field" id="auto-time-field"${(s.auto_notify_policy || 'always') === 'daily' ? '' : ' hidden'}>
+        <label for="auto_notify_time">每日汇总发送时间</label>
+        <input id="auto_notify_time" type="time" value="${s.auto_notify_time || '09:00'}">
+        <p class="field-hint">
+          到点发一条回执，<b>每天就这一条</b>。统计区间是<b>上次汇总通知到现在</b>（滚动窗口，跨天不漏）：
+          区间内有成功更新就汇总，没有也回一条确认定时任务在跑。
+          当天之后再有更新不补推，并入次日那条一起报，不会漏。改动后点「保存设置」生效。
+        </p>
+      </div>
+
+      <div class="field">
         <label for="health_check_wait">健康检查观察窗口（秒）</label>
         <input id="health_check_wait" name="health_check_wait" type="number" min="0" max="600" value="${s.health_check_wait}">
         <p class="field-hint">
@@ -2672,8 +2763,9 @@ function renderSettings() {
       <div class="checks" style="margin-top:14px">
         <label class="check"><input type="checkbox" id="registry_insecure" ${s.registry_insecure ? 'checked' : ''}> 允许 http 明文注册表（本地地址自动走 http，无需勾选）</label>
       </div>
-      <p class="field-hint">更新动作始终由人确认：提醒消息里点「立即更新」，或在此页「容器」标签点「更新」。
-        环境变量 <code>AUTO_UPDATE=true</code> 可改为发现即更新，该开关不在本页展示，保存设置不会改动它。</p>
+      <p class="field-hint">默认每个容器都由人确认：提醒消息里点「立即更新」，或在「容器」页点「更新」。
+        想让某个容器发现新版就自动重建，在「容器」页把它的「更新方式」改成「自动更新」——
+        每个容器独立控制，其余容器维持手动。启动后的首轮巡检与「立即巡检」的强制扫描不执行自动更新。</p>
     </section>
 
     <section class="sec" id="s-nodes">
@@ -2721,8 +2813,8 @@ function renderSettings() {
     <section class="sec" id="s-security">
       <h2>访问与凭据</h2>
       <p class="field-hint">
-        默认<b>不启用登录</b>，打开页面即可使用。本应用能重建任意容器（等同于系统最高权限），
-        如果端口会暴露到内网之外，建议在这里设一个访问密码。
+        本应用能重建任意容器（等同于系统最高权限），<b>必须设置访问密码</b>才能使用。
+        首次打开页面时会要求设置账号密码，也可以在这里随时修改。
       </p>
     <div class="field">
       <label for="admin_user">登录用户名</label>
@@ -2730,8 +2822,8 @@ function renderSettings() {
     </div>
     <div class="field">
       <label for="admin_password">访问密码</label>
-      <input id="admin_password" name="admin_password" type="password" value="${esc(s.admin_password)}" placeholder="留空表示不需要登录">
-      <p class="field-hint">保存后立即生效，无需重启；留空即关闭登录。改动后本页会自动改用新凭据，不用手动重登。</p>
+      <input id="admin_password" name="admin_password" type="password" value="${esc(s.admin_password)}" placeholder="留空表示不修改密码">
+      <p class="field-hint">保存后立即生效，无需重启；留空表示保持当前密码，不能关闭登录。改动后本页会自动改用新凭据，不用手动重登。</p>
     </div>
 
     <h3 class="form-section">消息推送接口</h3>
@@ -3034,11 +3126,20 @@ async function runSelfCheck() {
 async function loadStats() {
   state.stats = await api('/api/stats');
   renderStats();
+  return state.stats;
 }
 
 async function loadContainers() {
   const data = await api('/api/containers');
   state.containers = data.items || [];
+  try {
+    const modes = await api('/api/containers/update-modes');
+    state.updateModes = {};
+    (modes.targets || []).forEach((t) => { state.updateModes[t.name] = t.mode; });
+  } catch (e) {
+    // 读不到模式时按手动处理，别让容器页整块打不开。
+    state.updateModes = {};
+  }
   renderContainers();
 }
 
@@ -3046,8 +3147,8 @@ async function loadImages() {
   const data = await api('/api/images');
   state.images = data.items || [];
   // 丢掉已经不存在的勾选，免得删完之后按钮还指着空气
-  const alive = new Set(state.images.map((it) => it.id));
-  state.picked.forEach((id) => { if (!alive.has(id)) state.picked.delete(id); });
+  const alive = new Set(state.images.map(imageRowKey));
+  state.picked.forEach((key) => { if (!alive.has(key)) state.picked.delete(key); });
   renderImages();
 }
 
@@ -3146,6 +3247,24 @@ async function setMode(id, mode) {
   loadContainers();
 }
 
+// 单独设置一个容器的更新方式，不必整份设置保存。
+async function setUpdateMode(name, mode) {
+  try {
+    await api('/api/containers/' + encodeURIComponent(name) + '/update-mode', {
+      method: 'PUT',
+      body: JSON.stringify({ mode }),
+    });
+    state.updateModes[name] = mode;
+    // 列表里那格下拉和右栏详情读的都是 state.updateModes，改完立刻重绘一次；
+    // 不重绘的话要等下一轮轮询才看到真实状态，用户会以为没点上。
+    renderContainers();
+    toast(mode === 'auto' ? '已设为自动更新：发现新版将直接重建，不再询问' : '已改为手动确认');
+  } catch (e) {
+    toast('设置失败：' + e.message, 'danger');
+    loadContainers();
+  }
+}
+
 // 移除一条容器监控记录（不动容器本身）
 async function removeMonitorItem(id) {
   if (!confirm('确定不再监控这个容器？容器本身不会动，之后巡检也不会再把它加回来；想恢复可到「设置 → 扫描与检测」。')) return;
@@ -3178,12 +3297,20 @@ async function restoreMonitorItem(name) {
 
 /* ---------- 镜像操作 ---------- */
 
+// 镜像行的稳定标识：有引用时用完整 repo:tag，悬空镜像退回 ID。
+// 同一个 image ID 换源后可能挂多个 tag（新旧加速仓库指向同一份层），
+// 用 ID 当键会让两行串成一行 —— 点第二行的删除却拿到第一行，勾一个框两个都勾上。
+function imageRowKey(img) {
+  return img.dangling || !img.reference ? img.id : img.reference;
+}
+
 // 删本机镜像：不可逆，需要时只能重新拉
-async function doRemoveImages(ids, okMsg) {
+// items 是 [{id, ref}]：ref 为完整 repo:tag，优先按引用删（只摘这一个 tag）。
+async function doRemoveImages(items, okMsg) {
   try {
     const res = await api('/api/images/remove', {
       method: 'POST',
-      body: JSON.stringify({ ids, force: false }),
+      body: JSON.stringify({ items, force: false }),
     });
     const failed = (res.results || []).filter((r) => !r.ok);
     if (failed.length && !res.removed) {
@@ -3202,18 +3329,19 @@ async function doRemoveImages(ids, okMsg) {
 async function removeLocalImage(img) {
   const label = img.dangling ? '（无 TAG 镜像 ' + shortImageId(img.id) + '）' : img.reference;
   if (!confirm(`确认删除镜像 ${label}？\n\n删除后本机就没有这份了，需要时得重新拉取。`)) return;
-  await doRemoveImages([img.id], `已删除 ${label}`);
+  await doRemoveImages([{ id: img.id, ref: img.dangling ? '' : img.reference }], `已删除 ${label}`);
 }
 
-// 清理候选。按镜像 ID 去重：同一个镜像可能挂着多个 tag，
-// 不去重会对着同一个镜像删两次，第二次必然报错。
+// 清理候选。按行键（引用优先）去重：同一个 image ID 挂多个 tag 时，
+// 每个 tag 是一条独立引用，删其中一个不该影响另一个，不能被合并掉。
 function cleanCandidates(mode) {
   const seen = new Set();
   return state.images.filter((img) => {
     if (img.remote_only || img.in_used) return false;
     if (mode === 'dangling' && !img.dangling) return false;
-    if (seen.has(img.id)) return false;
-    seen.add(img.id);
+    const key = imageRowKey(img);
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }
@@ -3268,10 +3396,10 @@ async function doClean() {
     // 一次交太多会把 Docker 和这台机器一起拖住，分批发
     let removed = 0, failed = 0;
     for (let i = 0; i < items.length; i += 10) {
-      const chunk = items.slice(i, i + 10).map((it) => it.id);
+      const chunk = items.slice(i, i + 10).map((it) => ({ id: it.id, ref: it.dangling ? '' : it.reference }));
       const res = await api('/api/images/remove', {
         method: 'POST',
-        body: JSON.stringify({ ids: chunk, force: false }),
+        body: JSON.stringify({ items: chunk, force: false }),
       });
       removed += res.removed || 0;
       failed += (res.results || []).filter((r) => !r.ok).length;
@@ -3294,13 +3422,13 @@ async function removePicked() {
     toast('先勾选要删除的镜像', 'warn');
     return;
   }
-  const items = state.images.filter((it) => state.picked.has(it.id));
+  const items = state.images.filter((it) => state.picked.has(imageRowKey(it)));
   const total = items.reduce((a, b) => a + (b.size_bytes || 0), 0);
   if (!confirm(`确认删除勾选的 ${items.length} 个镜像（约 ${fmtSize(total)}）？`)) return;
 
-  const ids = items.map((it) => it.id);
+  const payload = items.map((it) => ({ id: it.id, ref: it.dangling ? '' : it.reference }));
   state.picked.clear();
-  await doRemoveImages(ids, `已删除 ${ids.length} 个镜像`);
+  await doRemoveImages(payload, `已删除 ${items.length} 个镜像`);
 }
 
 async function openTaskLog(id) {
@@ -3309,7 +3437,7 @@ async function openTaskLog(id) {
     $('#drawer-title').textContent = `任务 #${t.id} · ${t.container_name || ''} · ${TASK[t.status] ? TASK[t.status].text : t.status}`;
     const head = [
       `镜像      ${t.image_ref}`,
-      `来源      ${t.triggered_by || '—'}`,
+      `来源      ${triggerLabel(t.triggered_by)}`,
       `开始      ${fmtTime(t.started_at)}`,
       `结束      ${fmtTime(t.finished_at)}`,
       `耗时      ${fmtDuration(t.started_at, t.finished_at) || '—'}`,
@@ -3390,6 +3518,12 @@ function settingsPayload() {
     // 这一格页面上一定有；取不到值时按开启回传，跟后端默认保持一致。
     prune_old_image: $('#prune_old_image') ? $('#prune_old_image').checked : true,
     registry_insecure: $('#registry_insecure').checked,
+    // 自动更新结果通知策略：按钮组当前选中的那一个。
+    auto_notify_policy: document.querySelector('.seg-btn[data-auto-notify].on')?.dataset.autoNotify || 'always',
+    // 时间框即使因未选中 daily 而隐藏，value 依然可读，照常一起保存。
+    auto_notify_time: $('#auto_notify_time')?.value || '09:00',
+    // 容器更新模式每行独立提交，不在这里重复带上 —— 后端收到空字段会跳过目标表，
+    // 避免用一份旧快照覆盖用户刚在容器页改过的模式。
     // 这两个开关页面上没有，原样回传即可。
     // 早先这里硬编码成 false/true，会把用户通过环境变量开的自动更新悄悄关掉。
     auto_update: !!prev.auto_update,
@@ -3409,8 +3543,12 @@ async function persistSettings() {
     const user = payload.admin_user || 'admin';
     writeAuth(b64(user + ':' + payload.admin_password));
     rememberUser(user);
-  } else {
-    writeAuth('');
+  } else if (state.settings && state.settings.admin_password) {
+    // 留空 = 保持原密码（后端会回传当前值）。用户名可能改了，
+    // 用回传的密码重建凭据；这里绝不能清空，否则下一次请求就被自己踢出去。
+    const user = payload.admin_user || 'admin';
+    writeAuth(b64(user + ':' + state.settings.admin_password));
+    rememberUser(user);
   }
   return payload;
 }
@@ -4155,6 +4293,10 @@ document.addEventListener('click', async (ev) => {
     if (!c) return;
     const act = dAct.dataset.detailAct;
     if (act === 'update') triggerUpdate(c.id);
+    if (act === 'update-mode') {
+      const next = (state.updateModes[c.container_name] || 'notify') === 'auto' ? 'notify' : 'auto';
+      setUpdateMode(c.container_name, next); // 内部已重绘列表与详情
+    }
     if (act === 'ignore') toggleIgnore(c);
     if (act === 'remove') removeMonitorItem(c.id);
     return;
@@ -4173,7 +4315,7 @@ document.addEventListener('click', async (ev) => {
 
     // 镜像页只剩「删除」一个动作；更新容器请到「容器」页
     if (act === 'del') {
-      const img = state.images.find((i) => i.id === rowEl.dataset.imgid);
+      const img = state.images.find((i) => imageRowKey(i) === rowEl.dataset.imgid);
       if (!img) return;
       removeLocalImage(img);
       return;
@@ -4212,6 +4354,16 @@ document.addEventListener('click', async (ev) => {
     api('/api/notifications/' + readBtn.dataset.read + '/read', { method: 'POST' })
       .then(() => { loadNotifications(); loadStats(); })
       .catch((e) => toast('操作失败：' + e.message, 'danger'));
+    return;
+  }
+
+  // 自动更新通知策略：纯 UI 切换，点「保存设置」才落库。
+  const segBtn = ev.target.closest('.seg-btn[data-auto-notify]');
+  if (segBtn) {
+    document.querySelectorAll('.seg-btn[data-auto-notify]').forEach((b) => b.classList.remove('on'));
+    segBtn.classList.add('on');
+    // 只有选了「每天汇总」才露出时间框；hidden 由 style.css 顶部的规则兜底。
+    document.getElementById('auto-time-field')?.toggleAttribute('hidden', segBtn.dataset.autoNotify !== 'daily');
     return;
   }
 
@@ -4330,6 +4482,12 @@ document.addEventListener('change', (ev) => {
     return;
   }
 
+  const updSel = ev.target.closest('select[data-update-mode]');
+  if (updSel) {
+    setUpdateMode(updSel.dataset.updateMode, updSel.value);
+    return;
+  }
+
   const pick = ev.target.closest('input[data-pick]');
   if (pick) {
     const id = pick.dataset.pick;
@@ -4434,6 +4592,43 @@ function stopPolling() {
   }
 }
 
+async function doSetup(ev) {
+  ev.preventDefault();
+  const user = ($('#login-user').value || '').trim() || 'admin';
+  const pass = $('#login-pass').value || '';
+  const confirm = $('#login-confirm') ? $('#login-confirm').value : '';
+  const err = $('#login-error');
+  const fail = (msg) => { if (err) { err.textContent = msg; err.hidden = false; } };
+  if (pass.length < 6) { fail('密码至少 6 位'); return; }
+  if (pass !== confirm) { fail('两次输入的密码不一致'); return; }
+
+  const submit = $('#login-submit');
+  if (submit) { submit.disabled = true; submit.textContent = '正在设置…'; }
+  try {
+    await api('/api/setup', { method: 'POST', body: JSON.stringify({ user, password: pass }) });
+    writeAuth(b64(user + ':' + pass));
+    rememberUser(user);
+    // 先把表单恢复成登录的样子，再隐藏 —— 以后凭据失效弹登录框时文案才对。
+    showLogin('');
+    hideLogin();
+    uiReady = true;
+    switchTab(initialTab());
+    loadSettings().catch(() => {});
+    refresh();
+    startPolling();
+    toast('访问账号和密码已设置');
+  } catch (e) {
+    if (e && e.unauthorized) {
+      showSetup();
+      fail('设置失败，请重试');
+    } else {
+      fail((e && e.message) || '设置失败');
+    }
+  } finally {
+    if (submit) { submit.disabled = false; submit.textContent = '设置并进入'; }
+  }
+}
+
 async function doLogin(ev) {
   ev.preventDefault();
 
@@ -4467,7 +4662,12 @@ async function doLogin(ev) {
 
 async function boot() {
   try {
-    await loadStats();
+    const stats = await loadStats();
+    // 应用挂载了 docker.sock，没设密码不能放人进去。
+    if (stats && stats.setup_required) {
+      showSetup();
+      return;
+    }
   } catch (err) {
     if (err && err.unauthorized) {
       // 登录层已经显示，等用户输入
@@ -4488,7 +4688,9 @@ async function boot() {
 }
 
 document.addEventListener('submit', (ev) => {
-  if (ev.target.id === 'login-form') doLogin(ev);
+  if (ev.target.id === 'login-form') {
+    if (setupMode) doSetup(ev); else doLogin(ev);
+  }
 });
 
 // 主题按钮有两个（顶栏一个、登录层一个），绑同一个切换动作。

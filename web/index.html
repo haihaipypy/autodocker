@@ -27,7 +27,7 @@
   <form id="login-form" class="login-card">
     <div class="login-logo"><img src="/icon-192.png" alt="AutoDocker" width="46" height="46"></div>
     <h2>AutoDocker</h2>
-    <p class="login-sub">请输入访问账号</p>
+    <p class="login-sub" id="login-sub">请输入访问账号</p>
     <label class="login-field">
       <span>用户名</span>
       <input id="login-user" class="input" type="text" autocomplete="username" value="admin">
@@ -36,8 +36,12 @@
       <span>密码</span>
       <input id="login-pass" class="input" type="password" autocomplete="current-password">
     </label>
+    <label class="login-field" id="login-confirm-field" hidden>
+      <span>确认密码</span>
+      <input id="login-confirm" class="input" type="password" autocomplete="new-password">
+    </label>
     <p id="login-error" class="login-error" hidden></p>
-    <button class="btn fill login-btn" type="submit">登录</button>
+    <button class="btn fill login-btn" type="submit" id="login-submit">登录</button>
   </form>
   <button id="btn-theme-login" class="btn icon login-theme" type="button"
           title="切换深色模式" aria-label="切换深色模式">

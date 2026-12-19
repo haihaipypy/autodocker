@@ -119,6 +119,8 @@ func (s *Server) Handler() http.Handler {
 	// 「容器」与「镜像」是两个维度的东西，接口也分开：
 	// 容器能重建、镜像只能重拉或删除，混在一个列表里用户分不清点下去动了什么。
 	mux.HandleFunc("GET /api/containers", s.handleListContainers)
+	mux.HandleFunc("GET /api/containers/update-modes", s.handleListUpdateModes)
+	mux.HandleFunc("PUT /api/containers/{name}/update-mode", s.handleContainerUpdateMode)
 	mux.HandleFunc("GET /api/images", s.handleListImages)
 	mux.HandleFunc("POST /api/images", s.handleAddImage)
 	mux.HandleFunc("POST /api/images/pull", s.handlePullImage)
@@ -142,6 +144,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks", s.handleListTasks)
 	mux.HandleFunc("GET /api/tasks/{id}", s.handleTaskDetail)
 	mux.HandleFunc("POST /api/update", s.handleManualUpdate)
+
+	// 首启设置访问账号密码：没设密码时唯一允许写入设置的接口。
+	mux.HandleFunc("POST /api/setup", s.handleSetup)
 
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
@@ -236,37 +241,38 @@ func noCache(next http.Handler) http.Handler {
 	})
 }
 
+// publicAPIPath 自带鉴权、不依赖网页登录的接口。
+// 必须精确匹配路径：用前缀判断会顺手把 /api/push/token 或 /api/agent/* 全放开。
+func publicAPIPath(path string) bool {
+	return path == "/api/push" || // 调用方带自己的令牌
+		path == "/api/agent/ws" ||
+		path == "/api/agent/install.sh" ||
+		path == "/api/agent/binary"
+}
+
 // withAuth 在配置了访问密码时启用 HTTP Basic 认证。
-// 本服务挂载了 docker.sock，若暴露在公网务必设置密码。
-//
-// 密码默认为空，也就是**默认不启用登录** —— 装在自家 NAS 上时，
-// 每次打开都要求输密码只会惹人烦。需要加一道门时在设置页里填，保存即生效。
+// 本服务挂载了 docker.sock，权限等同于宿主机 root，所以**默认必须有密码**：
+// 没设置时只允许读 /api/stats（前端据此进入初始化）与 /api/setup（设置凭据），
+// 其余接口一律 401，避免审核或任何人打开页面就拿到一个裸奔的管理台。
 //
 // 只拦 /api 下的接口，静态页面本身必须能匿名打开：
 // 页面被 401 挡住时浏览器会弹出原生登录框，而在飞牛桌面的 iframe 里，
 // 这个弹框体验很差，部分壳还会直接判定页面不可用、显示成白屏。
-// 所以改由页面自己渲染登录界面，拿到凭据后给每个请求带上 Authorization 头。
+// 所以改由页面自己渲染登录/初始化界面，拿到凭据后给每个请求带上 Authorization 头。
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass := s.auth()
-		if pass == "" || !strings.HasPrefix(r.URL.Path, "/api/") {
+		if !strings.HasPrefix(r.URL.Path, "/api/") || publicAPIPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// 推送接口自带令牌鉴权（见 handlePush），不走网页登录：
-		// 调用方是别的程序，让它去保管管理员口令既别扭又扩大泄露面。
-		// 只放行 /api/push 本身，/api/push/token 那两个仍要登录。
-		if r.URL.Path == "/api/push" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// Agent 的三条链路同理：WebSocket 与二进制下发用节点令牌鉴权，
-		// 安装脚本不含任何机密。这里必须精确匹配路径 ——
-		// 用前缀判断会顺手把 /api/agent/* 全放开。
-		if r.URL.Path == "/api/agent/ws" ||
-			r.URL.Path == "/api/agent/install.sh" ||
-			r.URL.Path == "/api/agent/binary" {
-			next.ServeHTTP(w, r)
+		if pass == "" {
+			// 首启：只放行初始化必需的两条，其余全部挡住。
+			if r.URL.Path == "/api/stats" || r.URL.Path == "/api/setup" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeErr(w, http.StatusUnauthorized, "请先设置访问账号和密码")
 			return
 		}
 		if user == "" {

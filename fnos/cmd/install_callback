@@ -16,9 +16,8 @@ if [ -n "$CMD_DIR" ]; then
     chmod +x "${CMD_DIR}"/* 2>/dev/null
 fi
 
-# 安装向导不再收集登录账号密码：默认直接进页面，不弹登录框。
-# 需要给访问加一道门时，在应用「设置」里填访问密码即可（保存即生效），
-# 或者手工往 config.env 里追加 ADMIN_USER / ADMIN_PASSWORD。
+# 安装向导不收集登录账号密码：首次打开页面会强制设置，未设置前不显示任何容器信息。
+# 也可以手工往 config.env 里预置 ADMIN_USER / ADMIN_PASSWORD，装好即用。
 
 # 用 %q 转义写入，值里带空格、引号、$ 都不会破坏文件格式。
 # 文件只对应用用户可读（umask 077 + chmod 600）。
