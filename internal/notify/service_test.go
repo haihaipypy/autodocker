@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -471,11 +472,11 @@ func TestPushAutoDailySummarySkipsWhenNotDaily(t *testing.T) {
 
 // 日报文案必须把「哪一天」「从几点到几点」写死，别让用户自己猜时间；
 // 但无更新的空回执不写统计口径说明，保持简洁。
-func TestDailyReportTextStatesWindowAndScope(t *testing.T) {
+func TestBuildDailyReportStatesWindowAndScope(t *testing.T) {
 	now := time.Date(2026, 12, 10, 9, 5, 37, 0, time.Local)
 
 	// 首次运行退回 24 小时前，区间两端都要带完整日期：跨天时只写时间看不懂。
-	title, body := dailyReportText(now, now.Add(-24*time.Hour), nil)
+	title, body, card := buildDailyReport(now, now.Add(-24*time.Hour), nil)
 	if !strings.Contains(title, "12-10 09:05") {
 		t.Errorf("空回执标题应带推送时刻，实际 %q", title)
 	}
@@ -498,17 +499,72 @@ func TestDailyReportTextStatesWindowAndScope(t *testing.T) {
 	if strings.Contains(body, "09:05:37") {
 		t.Errorf("区间应只精确到分钟，实际:\n%s", body)
 	}
+	if m, ok := card.(map[string]any); !ok || m["schema"] != "2.0" {
+		t.Errorf("飞书空回执应是卡片 2.0，实际 %+v", card)
+	}
 
-	title, body = dailyReportText(now, now.Add(-time.Hour),
-		[]string{"12-10 08:30 web：1.2.3 → 1.2.4，更新成功"})
-	if !strings.Contains(title, "（1 项）") {
+	events := []store.AutoNotifyEvent{
+		{At: time.Date(2026, 12, 10, 8, 30, 0, 0, time.Local), Detail: "web：1.2.3 → 1.2.4，更新成功", NodeName: "node-b"},
+		{At: time.Date(2026, 12, 10, 8, 20, 0, 0, time.Local), Detail: "trackferry：2.0 → 2.1，更新成功"},
+		{At: time.Date(2026, 12, 10, 8, 25, 0, 0, time.Local), Detail: "iptv：3.0 → 3.1，更新成功", NodeName: "node-a"},
+		{At: time.Date(2026, 12, 10, 8, 40, 0, 0, time.Local), Detail: "1panel：4.0 → 4.1，更新成功", NodeName: "node-a"},
+	}
+	title, body, card = buildDailyReport(now, now.Add(-time.Hour), events)
+	if !strings.Contains(title, "（4 项）") {
 		t.Errorf("汇总标题应带项数，实际 %q", title)
 	}
 	if !strings.HasPrefix(body, "统计区间：2026-12-10 08:05 至 2026-12-10 09:05") {
 		t.Errorf("汇总正文首行应是统计区间，实际:\n%s", body)
 	}
-	if !strings.Contains(body, "08:30 web：1.2.3 → 1.2.4") {
+	// Hub 与各节点必须分开成组，顺序固定 Hub → 节点按名称排序。
+	hub := strings.Index(body, "🖥️ Hub（本机）")
+	na := strings.Index(body, "🌐 节点 · node-a")
+	nb := strings.Index(body, "🌐 节点 · node-b")
+	if hub < 0 || na < 0 || nb < 0 || !(hub < na && na < nb) {
+		t.Errorf("分组顺序不对（Hub → node-a → node-b），实际:\n%s", body)
+	}
+	if strings.Contains(body[:na], "node-a") || strings.Contains(body[na:nb], "web：1.2.3") {
+		t.Errorf("Hub 与节点明细混在一起了，实际:\n%s", body)
+	}
+	if !strings.Contains(body, "08:30 ✅ web：1.2.3 → 1.2.4") {
 		t.Errorf("汇总正文应带明细，实际:\n%s", body)
+	}
+	if !strings.Contains(body, dailyReportDivider) {
+		t.Errorf("分组之间应有分隔线，实际:\n%s", body)
+	}
+
+	// 飞书卡片：Hub 蓝色、节点橙色、版本绿色、组间分隔线都要齐。
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(card); err != nil {
+		t.Fatal(err)
+	}
+	cardText := buf.String()
+	for _, want := range []string{"<font color='blue'>Hub（本机）</font>",
+		"<font color='orange'>node-a</font>", "<font color='green'>1.2.4</font>", `"tag":"hr"`} {
+		if !strings.Contains(cardText, want) {
+			t.Errorf("飞书日报卡片缺少 %q，实际:\n%s", want, cardText)
+		}
+	}
+}
+
+// 升级前流水把节点名拼在明细前缀里，新版日报仍要把它们分到对应节点组，
+// 不能混进 Hub。
+func TestBuildDailyReportReadsLegacyNodePrefix(t *testing.T) {
+	now := time.Date(2026, 12, 10, 9, 5, 0, 0, time.Local)
+	events := []store.AutoNotifyEvent{
+		{At: now.Add(-time.Hour), Detail: "node-a · web：1.0 → 1.1，更新成功"},
+		{At: now.Add(-30 * time.Minute), Detail: "trackferry：2.0 → 2.1，更新成功"},
+	}
+	_, body, _ := buildDailyReport(now, now.Add(-2*time.Hour), events)
+	hub := strings.Index(body, "🖥️ Hub（本机）")
+	na := strings.Index(body, "🌐 节点 · node-a")
+	if hub < 0 || na < 0 || hub > na {
+		t.Fatalf("老流水未按节点分组，实际:\n%s", body)
+	}
+	if strings.Contains(body[hub:na], "node-a") || !strings.Contains(body[na:], "08:05 ✅ web：1.0 → 1.1") {
+		t.Fatalf("老流水的节点前缀应拆掉并归到节点组，实际:\n%s", body)
 	}
 }
 
@@ -535,4 +591,82 @@ func TestSummarySentDayReadsLegacyKey(t *testing.T) {
 	if got := s.summarySentDay(); got != "2026-12-11" {
 		t.Errorf("新键应优先，实际 %q", got)
 	}
+}
+
+// 即时自动更新通知要和日报同一套排版：emoji、分隔线、时间、节点、镜像，
+// 且不重复标题里的长句。失败通知保留原始原因。
+func TestBuildAutoResultPushMatchesDailyStyle(t *testing.T) {
+	n := &model.Notification{
+		ContainerName: "freellmapi-freellmapi-1",
+		ImageRef:      "ghcr.io/tashfeenahmed/freellmapi:latest",
+		LocalTag:      "3.1",
+		LatestTag:     "3.2",
+	}
+
+	ok := buildAutoResultPush(n, "1panel", true, "")
+	if !strings.HasPrefix(ok.Title, "✅ 自动更新完成 · ") {
+		t.Errorf("成功标题应简短且带状态，实际 %q", ok.Title)
+	}
+	for _, want := range []string{
+		"🕒 ", "（本机时间）", dailyReportDivider,
+		"🌐 节点 · 1panel", "✅ freellmapi-freellmapi-1：3.1 → 3.2",
+		"🐳 镜像：ghcr.io/tashfeenahmed/freellmapi:latest",
+		"原有挂载、端口与网络配置保持不变",
+	} {
+		if !strings.Contains(ok.Body, want) {
+			t.Errorf("通用正文缺少 %q，实际:\n%s", want, ok.Body)
+		}
+	}
+	if strings.Contains(ok.Body, "节点 1panel 上的容器") {
+		t.Errorf("不该再用长句重复标题内容，实际:\n%s", ok.Body)
+	}
+
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(ok.FeishuCard); err != nil {
+		t.Fatal(err)
+	}
+	cardText := buf.String()
+	for _, want := range []string{
+		`"schema":"2.0"`, `"template":"green"`,
+		"<font color='orange'>1panel</font>", "<font color='grey'>3.1</font>",
+		"<font color='green'>3.2</font>", "🐳 镜像：", `"tag":"hr"`,
+	} {
+		if !strings.Contains(cardText, want) {
+			t.Errorf("飞书即时通知卡片缺少 %q，实际:\n%s", want, cardText)
+		}
+	}
+
+	// Hub 本机成功：节点区应显示 Hub（本机）蓝色。
+	local := buildAutoResultPush(n, "", false, "")
+	if !strings.Contains(local.Body, "🖥️ Hub（本机）") || strings.Contains(local.Body, "1panel") {
+		t.Errorf("本机通知不该带节点名，实际:\n%s", local.Body)
+	}
+	if !strings.Contains(encodeCard(t, local.FeishuCard), "<font color='blue'>Hub（本机）</font>") {
+		t.Errorf("本机飞书卡片应为蓝色 Hub 标题")
+	}
+
+	// 失败通知：红色卡片 + 原始原因，不丢错误信息。
+	fail := buildAutoResultPush(n, "1panel", true, "读取拉取进度失败: context deadline exceeded")
+	if !strings.HasPrefix(fail.Title, "❌ 自动更新失败 · ") ||
+		!strings.Contains(fail.Body, "读取拉取进度失败: context deadline exceeded") {
+		t.Errorf("失败通知标题或原因不对，实际:\n%s\n%s", fail.Title, fail.Body)
+	}
+	failCard := encodeCard(t, fail.FeishuCard)
+	if !strings.Contains(failCard, `"template":"red"`) ||
+		!strings.Contains(failCard, "读取拉取进度失败: context deadline exceeded") {
+		t.Errorf("失败飞书卡片应为红色且带原因，实际:\n%s", failCard)
+	}
+}
+
+func encodeCard(t *testing.T, card any) string {
+	t.Helper()
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(card); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
 }

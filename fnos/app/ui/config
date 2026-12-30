@@ -4,9 +4,10 @@
             "title": "Docker 更新助手",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
-            "protocol": "http",
-            "port": "19999",
-            "url": "/",
+            "protocol": "",
+            "gatewayPrefix": "/app/Autodocker",
+            "gatewaySocket": "app.sock",
+            "url": "/app/Autodocker",
             "allUsers": false,
             "control": {
                 "accessPerm": "readonly"

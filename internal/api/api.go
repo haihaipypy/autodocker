@@ -282,7 +282,8 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		if !ok ||
 			subtle.ConstantTimeCompare([]byte(u), []byte(user)) != 1 ||
 			subtle.ConstantTimeCompare([]byte(p), []byte(pass)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="AutoDocker"`)
+			// 这里刻意不发 WWW-Authenticate：页面自己会弹登录层，而带上质询头后
+			// 个别内嵌 WebView 壳会弹原生登录框甚至判定页面不可用变白屏。
 			writeErr(w, http.StatusUnauthorized, "需要登录")
 			return
 		}

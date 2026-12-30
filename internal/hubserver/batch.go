@@ -202,7 +202,7 @@ func (s *Server) runBatch(nodeID int64, items []model.NodeContainer) {
 		started := time.Now()
 		// 走和单个更新完全相同的入口：指令怎么拼只有这一处，卡片按钮、
 		// 网页单容器按钮、批量都从这儿过，不会出现三条路三种行为。
-		if _, _, err := s.UpdateContainer(nodeID, it.ContainerID, it.ContainerName); err != nil {
+		if _, _, err := s.UpdateContainer(nodeID, it.ContainerID, it.ContainerName, ""); err != nil {
 			s.failMember(nodeID, it.ContainerName, err.Error())
 			return
 		}

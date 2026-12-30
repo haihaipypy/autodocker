@@ -4,10 +4,19 @@
 
 const $ = (sel) => document.querySelector(sel);
 
+// 更新模式的索引键：本机按容器名，节点按「node:<id>:<容器名>」，
+// 让本机与节点、不同节点之间的同名容器各管各的。
+function updateModeKey(nodeID, name) {
+  return Number(nodeID) > 0 ? 'node:' + nodeID + ':' + name : name;
+}
+function getUpdateMode(nodeID, name) {
+  return state.updateModes[updateModeKey(nodeID, name)] || 'notify';
+}
+
 const state = {
   stats: null,
   containers: [],
-  // 容器名 → 更新模式（notify / auto）。没有记录的容器按手动处理。
+  // "node_id:容器名" → 更新模式（notify / auto）。node_id=0 是本机，没有记录的按手动处理。
   updateModes: {},
   images: [],
   tasks: [],
@@ -212,7 +221,10 @@ async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   if (authToken) headers['Authorization'] = 'Basic ' + authToken;
 
-  const res = await fetch(path, { ...opts, headers });
+  // 页面可能挂在飞牛统一网关的前缀下（/app/Autodocker/），以 / 开头的绝对路径
+  // 会越过前缀打到网关根。一律转成相对当前页面的路径：直连根路径与网关子路径通用。
+  const url = path.startsWith('/') ? path.slice(1) : path;
+  const res = await fetch(url, { ...opts, headers });
 
   if (res.status === 401) {
     writeAuth('');
@@ -830,7 +842,7 @@ function renderContainers() {
       (img.status === 'update_available' || img.status === 'new_version_tag');
     const err = img.status === 'unknown' ? (img.last_error || '') : '';
     const acked = ackIgnored(img);
-    const updMode = state.updateModes[img.container_name] || 'notify';
+    const updMode = getUpdateMode(0, img.container_name);
 
     // 「可用」列的含义是「仓库里有没有更高的版本号」，不是「能拉到什么」。
     // 三种情况要分开写，否则会让人以为没取到数：
@@ -933,7 +945,7 @@ function renderContainerDetail() {
 
   const st = STATUS[c.status] || { text: c.status || '未知', cls: 'muted' };
   const acked = ackIgnored(c);
-  const updMode = state.updateModes[c.container_name] || 'notify';
+  const updMode = getUpdateMode(0, c.container_name);
   const canUpdate = !!c.container_id &&
     (c.status === 'update_available' || c.status === 'new_version_tag');
   const pillCls = (st.cls === 'warn' || st.cls === 'danger') ? 'seal' : (st.cls === 'ok' ? 'ok' : 'muted');
@@ -1089,10 +1101,14 @@ function nodeTag(id, name) {
   return ` <span class="badge muted">${esc(name || '节点 ' + id)}</span>`;
 }
 
-// 更新来源：auto 是巡检里按容器模式自动触发的，其余照原样显示。
+// 更新来源按「谁触发 + 在哪台机器执行」区分：
+// auto 是本机巡检按容器模式自动触发，hub_auto 是 Hub 按节点自动目标下发，
+// hub 是老库里未能区分自动/手动的 Hub 下发记录，其余照原样显示。
 function triggerLabel(by) {
   if (!by) return '—';
   if (by === 'auto') return '自动巡检';
+  if (by === 'hub_auto') return '节点自动更新';
+  if (by === 'hub') return '节点更新';
   return by;
 }
 
@@ -1439,6 +1455,14 @@ function nodeOneRow(c, node, op) {
         <div class="nrow-head"><b>${esc(c.container_name || '—')}</b>${badge(STATUS, shown)}</div>
         <div class="nrow-ref mono">${esc(c.image_ref)}</div>
         ${ver ? `<div class="nrow-ver">${ver}</div>` : ''}
+        <div class="nrow-mode">
+          <span>更新方式</span>
+          <select class="mode-select" data-node-update-mode="${node.id}" data-name="${esc(c.container_name)}"
+                  title="自动：这台节点巡检发现新版本直接按原配置重建，不再推卡片等确认">
+            <option value="notify"${getUpdateMode(node.id, c.container_name) === 'notify' ? ' selected' : ''}>手动确认</option>
+            <option value="auto"${getUpdateMode(node.id, c.container_name) === 'auto' ? ' selected' : ''}>自动更新</option>
+          </select>
+        </div>
         ${c.last_error ? `<div class="cell-err wrap" title="${esc(c.last_error)}">${esc(shortErr(c.last_error, 110))}</div>` : ''}
       </div>
       <div class="nrow-act">${nodeUpdateButton(c, node, op)}</div>
@@ -1574,6 +1598,15 @@ function nodeProjectRow(g, node, op, batch) {
           <span class="now">${esc(avail)}</span>
         </div>
         ${failLine}${errLine}
+        <div class="nrow-mode">
+          <span>更新方式</span>
+          <select class="mode-select" data-node-update-mode="${node.id}"
+                  data-members="${esc(members.map((m) => m.container_name).join(','))}"
+                  title="整组切换：自动更新时这台节点发现新版会直接重建该项目里的容器">
+            <option value="notify"${members.every((m) => getUpdateMode(node.id, m.container_name) !== 'auto') ? ' selected' : ''}>手动确认</option>
+            <option value="auto"${members.length > 0 && members.every((m) => getUpdateMode(node.id, m.container_name) === 'auto') ? ' selected' : ''}>自动更新</option>
+          </select>
+        </div>
       </div>
       <div class="nrow-act">${btn}</div>
     </div>`;
@@ -1689,7 +1722,7 @@ function openNodeForm() {
   // 用户可以直接改，不强制。
   const hub = $('#node-hub');
   if (!hub.value) {
-    try { hub.value = location.origin; } catch (_) { /* 某些内嵌浏览器不给 origin */ }
+    hub.value = directOrigin();
   }
   $('#node-name').focus();
 }
@@ -2600,6 +2633,20 @@ function renderGuide(ch) {
   guide.innerHTML = feishuGuideHtml();
 }
 
+// directOrigin 给出宿主机 19999 端口的直连地址。
+//
+// 页面经飞牛统一网关打开时在 https://<NAS>/app/Autodocker/，但远程节点 Agent、
+// 外部推送接口和直连访问走的都是独立的 19999 端口，不经过网关登录态；
+// 照着当前地址拼会把示例写成带 /app/Autodocker 或 https 的错误地址。
+function directOrigin() {
+  try {
+    if ((location.pathname || '').indexOf('/app/') === 0) {
+      return 'http://' + location.hostname + ':19999';
+    }
+    return location.origin;
+  } catch (_) { return ''; }
+}
+
 // pushSnippet 给调用方抄的 curl 示例。
 //
 // 协议与端口跟着当前页面走：用户从哪打开的，示例里就写哪个地址 ——
@@ -2607,7 +2654,7 @@ function renderGuide(ch) {
 function pushSnippet(token) {
   const hint = token || '<先在设置页生成令牌>';
   return [
-    `curl -X POST ${location.origin}/api/push \\`,
+    `curl -X POST ${directOrigin()}/api/push \\`,
     "  -H 'Content-Type: application/json' \\",
     `  -H 'X-Push-Token: ${hint}' \\`,
     `  -d '{"title":"备份完成","body":"共 3.2 GB"}'`,
@@ -2764,8 +2811,8 @@ function renderSettings() {
         <label class="check"><input type="checkbox" id="registry_insecure" ${s.registry_insecure ? 'checked' : ''}> 允许 http 明文注册表（本地地址自动走 http，无需勾选）</label>
       </div>
       <p class="field-hint">默认每个容器都由人确认：提醒消息里点「立即更新」，或在「容器」页点「更新」。
-        想让某个容器发现新版就自动重建，在「容器」页把它的「更新方式」改成「自动更新」——
-        每个容器独立控制，其余容器维持手动。启动后的首轮巡检与「立即巡检」的强制扫描不执行自动更新。</p>
+        想让某个容器发现新版就自动重建，在「容器」页或「节点」页把它的「更新方式」改成「自动更新」——
+        本机与节点、不同节点上的同名容器各自独立控制。开机后延时 10 分钟再巡检与自动更新；「立即巡检」的强制扫描不执行自动更新。</p>
     </section>
 
     <section class="sec" id="s-nodes">
@@ -3135,7 +3182,9 @@ async function loadContainers() {
   try {
     const modes = await api('/api/containers/update-modes');
     state.updateModes = {};
-    (modes.targets || []).forEach((t) => { state.updateModes[t.name] = t.mode; });
+    (modes.targets || []).forEach((t) => {
+      state.updateModes[updateModeKey(t.node_id, t.name)] = t.mode;
+    });
   } catch (e) {
     // 读不到模式时按手动处理，别让容器页整块打不开。
     state.updateModes = {};
@@ -3247,21 +3296,30 @@ async function setMode(id, mode) {
   loadContainers();
 }
 
-// 单独设置一个容器的更新方式，不必整份设置保存。
-async function setUpdateMode(name, mode) {
+// 单独设置一个（或一组）容器的更新方式，不必整份设置保存。
+// nodeID=0 是本机容器页；>0 是对应节点页（names 用于 compose 项目行整组切换）。
+async function setUpdateMode(name, mode, nodeID = 0, names = null) {
+  const id = Number(nodeID) || 0;
+  const list = names && names.length ? names : [name];
   try {
-    await api('/api/containers/' + encodeURIComponent(name) + '/update-mode', {
-      method: 'PUT',
-      body: JSON.stringify({ mode }),
-    });
-    state.updateModes[name] = mode;
+    for (const n of list) {
+      await api('/api/containers/' + encodeURIComponent(n) + '/update-mode', {
+        method: 'PUT',
+        body: JSON.stringify({ node_id: id, mode }),
+      });
+      state.updateModes[updateModeKey(id, n)] = mode;
+    }
     // 列表里那格下拉和右栏详情读的都是 state.updateModes，改完立刻重绘一次；
     // 不重绘的话要等下一轮轮询才看到真实状态，用户会以为没点上。
-    renderContainers();
-    toast(mode === 'auto' ? '已设为自动更新：发现新版将直接重建，不再询问' : '已改为手动确认');
+    if (id > 0) renderNodes();
+    else renderContainers();
+    toast(mode === 'auto'
+      ? (id > 0 ? '已设为自动更新：该节点发现新版将直接重建，不再询问' : '已设为自动更新：发现新版将直接重建，不再询问')
+      : '已改为手动确认');
   } catch (e) {
     toast('设置失败：' + e.message, 'danger');
-    loadContainers();
+    if (id > 0) loadNodes();
+    else loadContainers();
   }
 }
 
@@ -3519,9 +3577,16 @@ function settingsPayload() {
     prune_old_image: $('#prune_old_image') ? $('#prune_old_image').checked : true,
     registry_insecure: $('#registry_insecure').checked,
     // 自动更新结果通知策略：按钮组当前选中的那一个。
-    auto_notify_policy: document.querySelector('.seg-btn[data-auto-notify].on')?.dataset.autoNotify || 'always',
+    // 不用可选链：部分老 WebView 内核解析不了 ?. 会让整个脚本挂掉。
+    auto_notify_policy: (function () {
+      const b = document.querySelector('.seg-btn[data-auto-notify].on');
+      return (b && b.dataset.autoNotify) || 'always';
+    })(),
     // 时间框即使因未选中 daily 而隐藏，value 依然可读，照常一起保存。
-    auto_notify_time: $('#auto_notify_time')?.value || '09:00',
+    auto_notify_time: (function () {
+      const t = $('#auto_notify_time');
+      return (t && t.value) || '09:00';
+    })(),
     // 容器更新模式每行独立提交，不在这里重复带上 —— 后端收到空字段会跳过目标表，
     // 避免用一份旧快照覆盖用户刚在容器页改过的模式。
     // 这两个开关页面上没有，原样回传即可。
@@ -4294,7 +4359,7 @@ document.addEventListener('click', async (ev) => {
     const act = dAct.dataset.detailAct;
     if (act === 'update') triggerUpdate(c.id);
     if (act === 'update-mode') {
-      const next = (state.updateModes[c.container_name] || 'notify') === 'auto' ? 'notify' : 'auto';
+      const next = getUpdateMode(0, c.container_name) === 'auto' ? 'notify' : 'auto';
       setUpdateMode(c.container_name, next); // 内部已重绘列表与详情
     }
     if (act === 'ignore') toggleIgnore(c);
@@ -4363,7 +4428,8 @@ document.addEventListener('click', async (ev) => {
     document.querySelectorAll('.seg-btn[data-auto-notify]').forEach((b) => b.classList.remove('on'));
     segBtn.classList.add('on');
     // 只有选了「每天汇总」才露出时间框；hidden 由 style.css 顶部的规则兜底。
-    document.getElementById('auto-time-field')?.toggleAttribute('hidden', segBtn.dataset.autoNotify !== 'daily');
+    const autoTimeField = document.getElementById('auto-time-field');
+    if (autoTimeField) autoTimeField.toggleAttribute('hidden', segBtn.dataset.autoNotify !== 'daily');
     return;
   }
 
@@ -4485,6 +4551,15 @@ document.addEventListener('change', (ev) => {
   const updSel = ev.target.closest('select[data-update-mode]');
   if (updSel) {
     setUpdateMode(updSel.dataset.updateMode, updSel.value);
+    return;
+  }
+
+  const nodeModeSel = ev.target.closest('select[data-node-update-mode]');
+  if (nodeModeSel) {
+    const names = (nodeModeSel.dataset.members || nodeModeSel.dataset.name || '').split(',').filter(Boolean);
+    if (names.length) {
+      setUpdateMode(names[0], nodeModeSel.value, nodeModeSel.dataset.nodeUpdateMode, names);
+    }
     return;
   }
 

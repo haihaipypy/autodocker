@@ -248,3 +248,127 @@ func orDash(s string) string {
 func nodeColor(node string) string {
 	return "<font color='orange'>" + node + "</font>"
 }
+
+// DailyGroup 是自动更新日报里一台机器（Hub 或某台节点）的分组。
+// NodeName 为空表示 Hub 本机；Lines 是已带时间与 ✅ 的明细行。
+type DailyGroup struct {
+	NodeName string
+	Lines    []string
+}
+
+// BuildDailyReportCard 构造每日自动更新汇总卡片。
+//
+// 用卡片 2.0 而不是纯文本：纯文本在飞书里没有颜色也没有分隔线，
+// 本机和多个节点的更新混成一长串，手机上一屏看不完也扫不出重点。
+// 这里按 Hub / 各节点分块，组别用蓝、橙区分，版本变化用灰→绿区分。
+func BuildDailyReportCard(title, window string, total int, groups []DailyGroup) map[string]any {
+	template := "blue"
+	if total == 0 {
+		template = "grey"
+	}
+
+	summary := "✅ 本区间内没有容器被自动更新。"
+	if total > 0 {
+		summary = fmt.Sprintf("✅ 共 <font color='green'>%d 项</font> 更新成功", total)
+	}
+	elements := []any{
+		mdElement("<font color='grey'>🕒 " + window + "</font>\n" + summary),
+		hrElement(),
+	}
+	for i, g := range groups {
+		if i > 0 {
+			elements = append(elements, hrElement())
+		}
+		elements = append(elements, mdElement(dailyGroupTitle(g.NodeName, len(g.Lines))))
+		for _, line := range g.Lines {
+			elements = append(elements, mdElement(dailyLineMarkdown(line)))
+		}
+	}
+	elements = append(elements, noteElement("AutoDocker · 失败会即时单独告警，不并入本汇总"))
+	return card2(template, title, elements)
+}
+
+func dailyGroupTitle(nodeName string, count int) string {
+	label := "🖥️ **<font color='blue'>Hub（本机）</font>**"
+	if nodeName != "" {
+		label = "🌐 **" + nodeColor(nodeName) + "**"
+	}
+	return label + fmt.Sprintf("  <font color='grey'>%d 项</font>", count)
+}
+
+// dailyLineMarkdown 把「01-02 15:04 ✅ 容器：旧 → 新，更新成功」渲染成一行彩色明细。
+// 解析不出来时原样返回，不让格式变化把明细弄丢。
+func dailyLineMarkdown(line string) string {
+	rest := line
+	stamp := ""
+	if idx := strings.Index(rest, " ✅ "); idx >= 0 {
+		stamp = rest[:idx]
+		rest = rest[idx+len(" ✅ "):]
+	}
+	prefix := "✅ "
+	if stamp != "" {
+		prefix = "<font color='grey'>" + stamp + "</font>  ✅ "
+	}
+	return prefix + autoDetailMarkdown(rest)
+}
+
+// autoDetailMarkdown 把「容器：旧 → 新，更新成功」渲染成一行彩色明细，
+// 日报与单条即时通知共用同一套配色，视觉上保持一致。
+func autoDetailMarkdown(detail string) string {
+	name, result, ok := strings.Cut(detail, "：")
+	if !ok {
+		return detail
+	}
+	result = strings.TrimSuffix(result, "，更新成功")
+	result = strings.TrimSuffix(result, ", 更新成功")
+	if oldTag, newTag, ok := strings.Cut(result, " → "); ok {
+		result = "<font color='grey'>" + oldTag + "</font> → <font color='green'>" + newTag + "</font>"
+	} else {
+		result = "<font color='green'>" + result + "</font>"
+	}
+	return "**" + name + "**  " + result
+}
+
+// BuildAutoResultCard 构造单条自动更新即时通知（成功或失败），
+// 沿用日报的分区色、分隔线与「Hub / 节点」视觉语言，只讲时间、节点、容器、镜像与结果。
+func BuildAutoResultCard(title, stamp, nodeName string, remote bool, detail, imageRef, failReason string) map[string]any {
+	template := "green"
+	status := "✅ 更新成功"
+	if failReason != "" {
+		template, status = "red", "❌ 更新失败"
+	}
+
+	label := "🖥️ **<font color='blue'>Hub（本机）</font>**"
+	if remote {
+		if nodeName == "" {
+			nodeName = "远程节点"
+		}
+		label = "🌐 **" + nodeColor(nodeName) + "**"
+	}
+	if imageRef == "" {
+		imageRef = "—"
+	}
+
+	elements := []any{
+		mdElement("<font color='grey'>🕒 " + stamp + "（本机时间）</font>\n" + status),
+		hrElement(),
+		mdElement(label),
+	}
+	if failReason != "" {
+		name := detail
+		if before, _, ok := strings.Cut(detail, "："); ok {
+			name = before
+		}
+		elements = append(elements, mdElement("❌ **"+name+"**"))
+		elements = append(elements, mdElement("<font color='grey'>🐳 镜像：</font>"+imageRef))
+		elements = append(elements, hrElement())
+		elements = append(elements, mdElement(failReason))
+		elements = append(elements, noteElement("AutoDocker · 可在更新历史查看完整日志"))
+	} else {
+		elements = append(elements, mdElement("✅ "+autoDetailMarkdown(detail)))
+		elements = append(elements, mdElement("<font color='grey'>🐳 镜像：</font>"+imageRef))
+		elements = append(elements, hrElement())
+		elements = append(elements, noteElement("AutoDocker · 原有挂载、端口与网络配置保持不变"))
+	}
+	return card2(template, title, elements)
+}

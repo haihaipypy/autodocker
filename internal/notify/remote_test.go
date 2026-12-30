@@ -18,10 +18,11 @@ import (
 
 // fakeRemote 记录「往哪台机器发了什么指令」。
 type fakeRemote struct {
-	online bool
-	err    error
-	calls  []string
-	msg    string
+	online   bool
+	err      error
+	calls    []string
+	triggers []string
+	msg      string
 
 	// busy 让假节点模拟「更新还在跑」；默认 false 等于任务早就结束了。
 	busy bool
@@ -72,9 +73,10 @@ func (f *fakeRemote) OpResult(int64) (string, string, time.Time) {
 	return f.phase, f.message, f.updatedAt
 }
 
-func (f *fakeRemote) UpdateContainer(nodeID int64, containerID, containerName string) (string, *model.NodeContainer, error) {
+func (f *fakeRemote) UpdateContainer(nodeID int64, containerID, containerName, trigger string) (string, *model.NodeContainer, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, containerID)
+	f.triggers = append(f.triggers, trigger)
 	switch {
 	case f.failOnDispatch != "":
 		f.phase, f.message, f.updatedAt = hubproto.PhaseFailed, f.failOnDispatch, time.Now()

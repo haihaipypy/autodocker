@@ -459,7 +459,7 @@ func (c *Client) runUpdate(parent context.Context, cmd hubproto.Cmd) {
 		ImageRef:      imageRef,
 		ContainerID:   cmd.ContainerID,
 		ContainerName: name,
-		TriggeredBy:   "hub",
+		TriggeredBy:   hubproto.HubTaskTrigger(cmd.Trigger),
 	})
 	if err != nil {
 		c.log.Error("创建更新任务失败", "container", name, "err", err)
@@ -477,6 +477,7 @@ func (c *Client) runUpdate(parent context.Context, cmd hubproto.Cmd) {
 			ContainerName: name,
 			Message:       msg,
 			TaskID:        taskID,
+			Trigger:       cmd.Trigger,
 			At:            hubproto.Now(),
 		}); err != nil {
 			c.log.Debug("进度回传失败", "op", opID, "err", err)
@@ -494,7 +495,7 @@ func (c *Client) runUpdate(parent context.Context, cmd hubproto.Cmd) {
 		ImageRef:      target,
 		ContainerID:   cmd.ContainerID,
 		ContainerName: name,
-		TriggeredBy:   "hub",
+		TriggeredBy:   hubproto.HubTaskTrigger(cmd.Trigger),
 		PruneOldImage: cmd.PruneImage,
 		OnProgress: func(line string) {
 			if time.Since(lastSent) < 900*time.Millisecond {
@@ -550,7 +551,7 @@ func (c *Client) runPull(parent context.Context, cmd hubproto.Cmd) {
 		ImageRef:      imageRef,
 		ContainerID:   cmd.ContainerID,
 		ContainerName: name,
-		TriggeredBy:   "hub",
+		TriggeredBy:   hubproto.HubTaskTrigger(cmd.Trigger),
 	})
 	if err != nil {
 		c.log.Error("创建拉取任务失败", "container", name, "err", err)

@@ -97,6 +97,8 @@ stop_process() {
 
     # 兜底：pid 文件可能丢失或指向已复用的进程号，按可执行文件路径收一次尾
     pkill -f "${APPDEST}/bin/autodocker" 2>/dev/null
+    # 统一网关 Socket 也一起清掉，避免停服后残留旧 Socket 让人误以为服务还在
+    rm -f "${APPDEST}/app.sock" 2>/dev/null
 
     log_msg "已停止"
     return 0

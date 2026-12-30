@@ -954,6 +954,9 @@ func (s *Scanner) splitAutoHits(hits []updateHit) (auto, manual []updateHit) {
 	}
 	modes := make(map[string]model.UpdateMode, len(targets))
 	for _, t := range targets {
+		if t.NodeID != 0 {
+			continue // 节点目标只归 Hub 的远端判定用，不影响本机分流
+		}
 		modes[t.Name] = model.UpdateMode(t.Mode)
 	}
 	for _, h := range hits {

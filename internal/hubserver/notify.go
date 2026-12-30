@@ -46,11 +46,39 @@ type nodeHit struct {
 // 项目一次推 6 条消息、点 6 次，手机上一屏全是它。项目名来自容器标签，
 // 老 Agent 不上报这个字段，那时就退化成一条一个。
 func (s *Server) notifyUpdates(nodeID int64, nodeName string, list []model.NodeContainer) {
-	if s.cfg.Notifier == nil || nodeID <= 0 {
+	if nodeID <= 0 {
+		return
+	}
+
+	// 设成自动更新的节点容器从「待确认提醒」里摘出来，交给自动更新链路：
+	// 不能先推「是否更新」卡片再自动重建，否则用户点上去只会报「已是最新」。
+	// 判定放在 Hub 侧，Agent 只扫描上报；开机延时窗口由 AutoUpdateNode 内部复用。
+	manualList := list
+	if s.cfg.AutoUpdateNode != nil {
+		autoTargets, err := s.st.ListAutoContainerTargets(nodeID)
+		if err != nil {
+			s.log.Warn("读取节点自动更新目标失败", "node", nodeName, "err", err)
+		} else if len(autoTargets) > 0 {
+			var auto []model.NodeContainer
+			manualList = nil
+			for _, c := range list {
+				if autoTargets[c.ContainerName] {
+					auto = append(auto, c)
+				} else {
+					manualList = append(manualList, c)
+				}
+			}
+			if len(auto) > 0 {
+				go s.cfg.AutoUpdateNode(context.Background(), nodeID, nodeName, auto)
+			}
+		}
+	}
+
+	if s.cfg.Notifier == nil || len(manualList) == 0 {
 		return
 	}
 	var hits []nodeHit
-	for _, c := range list {
+	for _, c := range manualList {
 		// 只提醒容器维度：闲置镜像与纯远端盯梢项在节点页没有操作入口，
 		// 推出来也只能看着，点不了。
 		if c.Origin != "" && c.Origin != model.OriginContainer {

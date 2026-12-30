@@ -27,8 +27,9 @@ const (
 
 // ContainerTarget 一个容器的更新模式设置。
 type ContainerTarget struct {
-	Name string     `json:"name"`
-	Mode UpdateMode `json:"mode"`
+	NodeID int64      `json:"node_id"` // 0 = 本机，>0 = 对应远程节点
+	Name   string     `json:"name"`
+	Mode   UpdateMode `json:"mode"`
 }
 
 // AutoNotifyPolicy 自动更新完成后的通知策略（全局）。
@@ -292,8 +293,13 @@ type Notification struct {
 	MessageID string  `json:"message_id"`
 
 	Deliveries []Delivery `json:"deliveries,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
+
+	// TriggeredBy 记下这条通知是不是自动更新落下的静默记录（"auto"）。
+	// 自动更新不推「是否更新」卡片，但要留一条记录用于版本去重与结果回写；
+	// 节点回传 done/failed 时据此按自动更新策略推送，而不是当成用户手动点的那次。
+	TriggeredBy string    `json:"-"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // Delivery 一条通知在某一个渠道上的投递坐标。

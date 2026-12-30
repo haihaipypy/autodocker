@@ -27,6 +27,8 @@ import (
 // Options 更新行为配置。
 type Options struct {
 	PullTimeout       time.Duration
+	PullMirrorTimeout time.Duration // 单个加速源的最长等待，超时换下一个
+	Mirrors           []string      // 加速源主机列表（按优先级）
 	StopTimeoutSec    int
 	HealthCheckWait   time.Duration
 	RollbackOnFailure bool
@@ -179,6 +181,9 @@ func withDefaults(opt Options) Options {
 	if opt.PullTimeout <= 0 {
 		opt.PullTimeout = 30 * time.Minute
 	}
+	if opt.PullMirrorTimeout <= 0 {
+		opt.PullMirrorTimeout = 8 * time.Minute
+	}
 	if opt.StopTimeoutSec <= 0 {
 		opt.StopTimeoutSec = 30
 	}
@@ -314,8 +319,10 @@ func (u *Updater) Run(ctx context.Context, req Request) error {
 	// 拉取新镜像
 	logf("拉取镜像 %s", req.ImageRef)
 	pullCtx, cancelPull := context.WithTimeout(ctx, opt.PullTimeout)
-	err = u.dk.PullImage(pullCtx, req.ImageRef, func(format string, args ...any) {
-		logf(format, args...)
+	err = u.dk.PullImageWithMirrors(pullCtx, req.ImageRef, dockerx.PullOptions{
+		Mirrors:    opt.Mirrors,
+		StallLimit: opt.PullMirrorTimeout,
+		Logf:       logf,
 	})
 	cancelPull()
 	if err != nil {
@@ -629,8 +636,10 @@ func (u *Updater) Pull(ctx context.Context, req PullRequest) error {
 	}
 
 	pullCtx, cancel := context.WithTimeout(ctx, opt.PullTimeout)
-	err := u.dk.PullImage(pullCtx, req.ImageRef, func(format string, args ...any) {
-		logf(format, args...)
+	err := u.dk.PullImageWithMirrors(pullCtx, req.ImageRef, dockerx.PullOptions{
+		Mirrors:    opt.Mirrors,
+		StallLimit: opt.PullMirrorTimeout,
+		Logf:       logf,
 	})
 	cancel()
 	if err != nil {

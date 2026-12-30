@@ -156,6 +156,15 @@ type Service struct {
 	// 同时起两批只会在第一个成员就撞「已有更新任务正在执行」，
 	// 用户看到的是「点了没反应还报错」。串起来，第二批等第一批跑完再开始。
 	batchMu sync.Mutex
+
+	// 节点自动更新：开机延时窗口，与本机 scheduler 共用同一个起点。
+	// Agent 一连上就立刻上报，不挡住的话会绕过 10 分钟延时直接重建容器。
+	startupAt func() time.Time
+
+	// 每台节点同时只允许一个自动更新判定协程在跑，避免一轮上报里的多个候选
+	// 一起下发、撞上 Agent 那把「已有更新任务正在执行」的锁。
+	autoRemoteMu      sync.Mutex
+	autoRemoteRunning map[int64]bool
 }
 
 // New 构造通知服务。baseCtx 用于派生异步更新任务的上下文。
@@ -229,7 +238,7 @@ type RemoteNodes interface {
 	//
 	// 快照要带回来：容器被重建过时提醒里的编号已经过期，服务端按名字找回了
 	// 新编号，这边得把它写回通知，否则节点回传结果时对不上那一条卡片。
-	UpdateContainer(nodeID int64, containerID, containerName string) (string, *model.NodeContainer, error)
+	UpdateContainer(nodeID int64, containerID, containerName, trigger string) (string, *model.NodeContainer, error)
 	// PullContainer 只让节点把镜像拉下来，不重建容器。
 	//
 	// 批量更新的第一步：整批镜像先拉齐，再动容器。旧 Agent 会回
@@ -272,6 +281,12 @@ func (s *Service) SetRemoteNodes(r RemoteNodes) {
 	s.remoteMu.Lock()
 	s.remote = r
 	s.remoteMu.Unlock()
+}
+
+// SetStartupAt 注入节点自动更新要复用的开机延时窗口终点。
+// 与本机 scheduler 的 startupAt 是同一个时刻，避免 Agent 抢跑。
+func (s *Service) SetStartupAt(get func() time.Time) {
+	s.startupAt = get
 }
 
 // channelEnabled 渠道开关是否打开。没下发过一律按关闭处理：
@@ -726,9 +741,10 @@ func (s *Service) Notify(ctx context.Context, n *model.Notification) (string, er
 
 // PushRequest 外部应用交代要推的一条消息。
 type PushRequest struct {
-	Title   string
-	Body    string
-	Channel string // 空或 all 表示所有已就绪渠道
+	Title      string
+	Body       string
+	Channel    string // 空或 all 表示所有已就绪渠道
+	FeishuCard any    // 可选：非空时飞书走卡片 2.0（支持颜色与分隔线），其余渠道仍用 Title/Body
 }
 
 // PushResult 单个渠道的投递结果。
@@ -761,7 +777,11 @@ func (s *Service) Push(ctx context.Context, in PushRequest) ([]PushResult, error
 		var serr error
 		switch ch {
 		case model.ChannelFeishu:
-			_, serr = s.fs.SendText(ctx, s.fs.DefaultChatID(), plainMessage(title, body))
+			if in.FeishuCard != nil {
+				_, serr = s.fs.SendCard(ctx, s.fs.DefaultChatID(), in.FeishuCard)
+			} else {
+				_, serr = s.fs.SendText(ctx, s.fs.DefaultChatID(), plainMessage(title, body))
+			}
 		case model.ChannelTelegram:
 			// Telegram 那边 parse_mode 是 HTML，正文必须转义：
 			// 用户消息里出现 < 或 & 会让接口直接报 400，而报错只说「can't parse entities」。
@@ -1360,7 +1380,7 @@ func (s *Service) applyRemoteUpdate(n *model.Notification) actionOutcome {
 	if err := s.st.SetNotificationCardState(n.ID, model.CardUpdating); err != nil {
 		s.log.Warn("更新通知状态失败", "err", err)
 	}
-	msg, resolved, err := r.UpdateContainer(n.NodeID, n.ContainerID, n.ContainerName)
+	msg, resolved, err := r.UpdateContainer(n.NodeID, n.ContainerID, n.ContainerName, "")
 	if err != nil {
 		detail := "在 " + where + " 上执行更新失败：" + err.Error()
 		// 说明一起落库。否则网页上只剩一个「失败」徽章，用户不知道该改什么，
@@ -1390,6 +1410,56 @@ func (s *Service) applyRemoteUpdate(n *model.Notification) actionOutcome {
 		State:  model.CardUpdating,
 		Detail: msg + "\n正在 " + where + " 上重建容器，完成后本条消息会自动更新结果。",
 	}
+}
+
+// RecoverInterruptedUpdates 收尾上次进程异常退出时卡在「更新中」的本地更新。
+//
+// 手动更新走 TriggerUpdate：先把通知卡片置成 updating 落库，再起 goroutine 跑更新，
+// 结果由 goroutine 收尾写回。进程被杀（退出应用、强制重启、崩溃）时这个 goroutine
+// 一起消失，收尾那段永远不执行：任务表被 RecoverStaleTasks 标成失败（网页显示
+// 「已失败」），通知卡片却永远停在 updating —— 而 updating 卡片刻意不带按钮，
+// 用户既看不到真实结果，也没法在卡片上重试，只能专门去打开网页。
+//
+// 启动时调用一次：把这类卡片回写成 failed，并 editDelivery 把手机上的卡片也改成
+// 带「重试更新」按钮的失败态，用户直接在消息里点一下就能重来。
+//
+// 有三个边界必须守住：
+//   - 远端通知不碰（按节点回传的 done 事件收尾，进程重启时 Agent 可能还在跑）；
+//   - 真还有任务在跑的不碰（正常重启后 RecoverStaleTasks 已清空，这里是双保险）；
+//   - 回写卡片失败只记日志、不影响其余条目 —— 一条卡住不该拖垮整批恢复。
+func (s *Service) RecoverInterruptedUpdates() int {
+	ns, err := s.st.ListStaleLocalUpdatingNotifications()
+	if err != nil {
+		s.log.Warn("读取中断的更新卡片失败", "err", err)
+		return 0
+	}
+
+	const detail = "更新中断：服务在更新过程中退出，这次任务没能完成。可以点下方「重试更新」重新执行。"
+	recovered := 0
+	for i := range ns {
+		n := &ns[i]
+		if s.updateStillRunning(n) {
+			s.log.Info("跳过恢复：更新仍在运行", "notif", n.ID, "container", n.ContainerName)
+			continue
+		}
+		state := model.CardFailed
+		if err := s.st.SetNotificationCardResult(n.ID, state, detail); err != nil {
+			s.log.Warn("回写中断卡片状态失败", "notif", n.ID, "err", err)
+			continue
+		}
+		n.CardState = state
+
+		// 发布时间窗口，逐条回写各个渠道的卡片；失败只记日志。
+		ctx, cancel := context.WithTimeout(s.baseCtx, 30*time.Second)
+		for _, d := range s.deliveryTargets(n) {
+			s.editDelivery(ctx, n, d, state, detail)
+		}
+		cancel()
+
+		recovered++
+		s.log.Info("已收尾中断的更新卡片", "notif", n.ID, "container", n.ContainerName)
+	}
+	return recovered
 }
 
 // updateStillRunning 这条通知对应的更新是否真的还在跑。
@@ -1761,7 +1831,7 @@ func (s *Service) runRemoteMember(ctx context.Context, n *model.Notification, m 
 		return errors.New("节点不在线")
 	}
 	startedAt := time.Now()
-	_, resolved, err := r.UpdateContainer(n.NodeID, m.ContainerID, m.ContainerName)
+	_, resolved, err := r.UpdateContainer(n.NodeID, m.ContainerID, m.ContainerName, "")
 	if err != nil {
 		return err
 	}
@@ -1895,6 +1965,10 @@ func (s *Service) NodeOpEvent(nodeID int64, ev hubproto.Event) {
 		for _, d := range s.deliveryTargets(n) {
 			s.editDelivery(ctx, n, d, state, detail)
 		}
+		// 自动更新落的是静默记录，没有卡片可改；结果要按自动更新策略推送。
+		if n.TriggeredBy == autoRemoteTrigger {
+			s.notifyAutoRemoteResult(ctx, n, detail, ev.Phase == hubproto.PhaseFailed)
+		}
 	}
 	s.log.Info("节点更新结果已写回卡片", "node_id", nodeID,
 		"container", ev.ContainerName, "phase", ev.Phase, "cards", len(list))
@@ -2021,10 +2095,7 @@ func (s *Service) notifyAutoResult(ctx context.Context, n *model.Notification, t
 		s.log.Warn("自动更新失败，推送告警", "container", n.ContainerName, "err", err)
 		pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if _, perr := s.Push(pushCtx, PushRequest{
-			Title: "自动更新失败：" + n.ContainerName,
-			Body:  detail,
-		}); perr != nil {
+		if _, perr := s.Push(pushCtx, buildAutoResultPush(n, "", false, detail)); perr != nil {
 			s.log.Warn("自动更新失败告警推送失败", "err", perr)
 		}
 		return
@@ -2040,7 +2111,7 @@ func (s *Service) notifyAutoResult(ctx context.Context, n *model.Notification, t
 		if n.LatestTag == "" {
 			line = fmt.Sprintf("%s：更新成功", n.ContainerName)
 		}
-		if e := s.st.AddAutoNotifyEvent(time.Now(), line); e != nil {
+		if e := s.st.AddAutoNotifyEvent(time.Now(), line, ""); e != nil {
 			s.log.Warn("记录每日汇总失败", "err", e)
 		}
 		return
@@ -2048,11 +2119,7 @@ func (s *Service) notifyAutoResult(ctx context.Context, n *model.Notification, t
 
 	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	body := fmt.Sprintf("容器 %s 已自动更新，原有挂载、端口与网络配置保持不变。", n.ContainerName)
-	if _, perr := s.Push(pushCtx, PushRequest{
-		Title: "自动更新完成：" + n.ContainerName,
-		Body:  body,
-	}); perr != nil {
+	if _, perr := s.Push(pushCtx, buildAutoResultPush(n, "", false, "")); perr != nil {
 		s.log.Warn("自动更新结果推送失败", "err", perr)
 	}
 }
@@ -2092,22 +2159,6 @@ func (s *Service) summaryCursor(now time.Time) time.Time {
 	return now.Add(-24 * time.Hour)
 }
 
-// dailyReportText 拼「自动更新日报」的标题与正文。
-//
-// 区间起点来自游标（上次通知时刻），终点是实际推送时刻，所以跨天的更新
-// 不会漏：昨天汇总之后、今天零点之前发生的那几条，会被下一个窗口收进来。
-func dailyReportText(now, since time.Time, details []string) (title, body string) {
-	window := fmt.Sprintf("统计区间：%s 至 %s（本机时间）",
-		since.Format("2006-01-02 15:04"), now.Format("2006-01-02 15:04"))
-	head := "自动更新日报 · " + now.Format("01-02 15:04")
-	if len(details) > 0 {
-		return fmt.Sprintf("%s（%d 项）", head, len(details)),
-			window + "\n" + strings.Join(details, "\n")
-	}
-	body = window + "\n本区间内没有容器被自动更新。"
-	return head, body
-}
-
 // PushAutoDailySummary 到点推送自动更新汇总。
 //
 // 由 scheduler 在到达设定时刻后的每一轮 tick 调用（每 30 秒一次）。
@@ -2134,15 +2185,11 @@ func (s *Service) PushAutoDailySummary(ctx context.Context) {
 		return
 	}
 
-	details := make([]string, 0, len(events))
-	for _, e := range events {
-		details = append(details, e.At.Format("01-02 15:04")+" "+e.Detail)
-	}
-	title, body := dailyReportText(now, since, details)
+	title, body, card := buildDailyReport(now, since, events)
 
 	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, perr := s.Push(pushCtx, PushRequest{Title: title, Body: body}); perr != nil {
+	if _, perr := s.Push(pushCtx, PushRequest{Title: title, Body: body, FeishuCard: card}); perr != nil {
 		s.log.Warn("每日汇总推送失败", "err", perr)
 		return
 	}

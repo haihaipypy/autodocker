@@ -676,13 +676,16 @@ func (s *Server) handleListUpdateModes(w http.ResponseWriter, r *http.Request) {
 	// 大写 Name/Mode，前端按小写读会拿到 undefined，下一轮轮询就把模式全冲回手动。
 	out := make([]model.ContainerTarget, 0, len(targets))
 	for _, t := range targets {
-		out = append(out, model.ContainerTarget{Name: t.Name, Mode: model.UpdateMode(t.Mode)})
+		out = append(out, model.ContainerTarget{
+			NodeID: t.NodeID, Name: t.Name, Mode: model.UpdateMode(t.Mode),
+		})
 	}
 	writeOK(w, map[string]any{"targets": out})
 }
 
 type updateModeReq struct {
-	Mode string `json:"mode"`
+	NodeID int64  `json:"node_id"` // 0 = 本机，>0 = 对应远程节点
+	Mode   string `json:"mode"`
 }
 
 // handleContainerUpdateMode 单独设置一个容器的更新模式，不必整份设置保存。
@@ -697,6 +700,10 @@ func (s *Server) handleContainerUpdateMode(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "请求体格式错误: "+err.Error())
 		return
 	}
+	if in.NodeID < 0 {
+		writeErr(w, http.StatusBadRequest, "节点编号无效")
+		return
+	}
 	mode := model.UpdateMode(in.Mode)
 	switch mode {
 	case model.UpdateModeAuto, model.UpdateModeNotify:
@@ -704,11 +711,11 @@ func (s *Server) handleContainerUpdateMode(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "更新模式无效，只能是 auto 或 notify")
 		return
 	}
-	if err := s.st.SetContainerTarget(name, string(mode)); err != nil {
+	if err := s.st.SetContainerTargetForNode(in.NodeID, name, string(mode)); err != nil {
 		writeErr(w, http.StatusInternalServerError, "更新失败: "+err.Error())
 		return
 	}
-	writeOK(w, map[string]any{"name": name, "mode": mode})
+	writeOK(w, map[string]any{"node_id": in.NodeID, "name": name, "mode": mode})
 }
 
 type pullImageReq struct {
@@ -1695,6 +1702,9 @@ func (s *Server) LoadSettings() model.Settings {
 	if targets, err := s.st.ListContainerTargets(); err == nil {
 		out.ContainerTargets = make([]model.ContainerTarget, 0, len(targets))
 		for _, t := range targets {
+			if t.NodeID != 0 {
+				continue // 节点目标由节点页独立维护，不混进设置页的本机清单
+			}
 			out.ContainerTargets = append(out.ContainerTargets, model.ContainerTarget{
 				Name: t.Name,
 				Mode: model.UpdateMode(t.Mode),
@@ -1790,7 +1800,9 @@ func (s *Server) saveSettings(in model.Settings) error {
 	if in.ContainerTargets != nil {
 		targets := make([]store.ContainerTarget, 0, len(in.ContainerTargets))
 		for _, t := range in.ContainerTargets {
-			targets = append(targets, store.ContainerTarget{Name: t.Name, Mode: string(t.Mode)})
+			targets = append(targets, store.ContainerTarget{
+				NodeID: t.NodeID, Name: t.Name, Mode: string(t.Mode),
+			})
 		}
 		if err := s.st.ReplaceContainerTargets(targets); err != nil {
 			return err
@@ -1825,8 +1837,17 @@ func (s *Server) applyScannerOptions(in model.Settings) {
 // ApplySettings 把设置推送到各组件，无需重启即可生效。
 func (s *Server) ApplySettings(in model.Settings) {
 	s.applyScannerOptions(in)
+	// 设置页留空时沿用 Docker 守护进程里配好的加速器：
+	// 那台机器既然拉得动镜像，多半就是靠它，没道理让本服务反着来。
+	mirrorText := in.RegistryMirror
+	if strings.TrimSpace(mirrorText) == "" {
+		mirrorText = s.cfg.RegistryMirror
+	}
+	mirrors := registry.ParseMirrors(mirrorText)
 	s.up.SetOptions(updater.Options{
 		PullTimeout:       s.cfg.PullTimeout,
+		PullMirrorTimeout: s.cfg.PullMirrorTimeout,
+		Mirrors:           mirrors,
 		StopTimeoutSec:    30,
 		HealthCheckWait:   time.Duration(in.HealthCheckWait) * time.Second,
 		RollbackOnFailure: in.RollbackOnFailure,
@@ -1838,14 +1859,8 @@ func (s *Server) ApplySettings(in model.Settings) {
 	// 注册表加速也必须在这里下发：早先只把它交给启动时的环境变量，
 	// 于是用户在设置页填的加速地址保存后毫无作用，检测照样全是「未知」。
 	if s.reg != nil {
-		mirrors := in.RegistryMirror
-		if strings.TrimSpace(mirrors) == "" {
-			// 设置页留空时沿用 Docker 守护进程里配好的加速器：
-			// 那台机器既然拉得动镜像，多半就是靠它，没道理让本服务反着来。
-			mirrors = s.cfg.RegistryMirror
-		}
 		s.reg.SetOptions(registry.Options{
-			Mirrors:  registry.ParseMirrors(mirrors),
+			Mirrors:  mirrors,
 			Insecure: in.RegistryInsecure,
 			Auth:     s.cfg.RegistryAuth,
 		})

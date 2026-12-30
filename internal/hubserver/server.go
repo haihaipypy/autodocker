@@ -46,6 +46,13 @@ type Config struct {
 	// Agent 那边一个都不该有。留空时只落库不推送（测试与未配渠道的场景）。
 	Notifier Notifier
 
+	// AutoUpdateNode 执行节点自动更新的判定与下发，由 notify.Service 实现。
+	//
+	// 它持有节点维度的 container_targets 判定、静默通知落库、开机延时窗口
+	// 和自动更新结果策略。为 nil 时节点发现更新一律走手动提醒卡片。
+	// 异步调用，不能阻塞 WS 读循环。
+	AutoUpdateNode func(ctx context.Context, nodeID int64, nodeName string, list []model.NodeContainer)
+
 	// OnOp 每次收到节点的操作进度时回调，用来把「更新到哪一步了」写回卡片。
 	//
 	// 用回调而不是让 hubserver 直接依赖通知服务：两者本来就该互不认识，
@@ -108,6 +115,12 @@ type Server struct {
 	// 落库反而要处理「重启后一堆永远停在更新中」的残留。
 	opsMu sync.Mutex
 	ops   map[int64]*OpState
+
+	// 自动更新下发时在 Hub 侧记一笔，等 Agent 回传 start 事件用来补来源。
+	// 老 Agent 不认识 Cmd.Trigger，不会在 Event 里带回来；没有这笔记录的话
+	// Hub 侧历史会把自动更新误标成手动下发。
+	autoSrcMu sync.Mutex
+	autoSrc   map[string]time.Time
 
 	// 升级相关的瞬时状态，同样只放内存。
 	//
@@ -288,7 +301,7 @@ func (s *Server) SendWait(nodeID int64, action string, data any, timeout time.Du
 //
 // 第二个返回值是实际下发的那个容器快照，调用方要用它把提醒上的编号对齐 ——
 // 节点跑完回传的事件带的是新编号，不写回通知，结果就永远对不上。
-func (s *Server) UpdateContainer(nodeID int64, containerID, containerName string) (string, *model.NodeContainer, error) {
+func (s *Server) UpdateContainer(nodeID int64, containerID, containerName, trigger string) (string, *model.NodeContainer, error) {
 	if containerID == "" && containerName == "" {
 		return "", nil, errors.New("缺少容器标识")
 	}
@@ -311,14 +324,55 @@ func (s *Server) UpdateContainer(nodeID int64, containerID, containerName string
 		ContainerName: c.ContainerName,
 		ImageRef:      c.ImageRef,
 		PruneImage:    prune,
+		Trigger:       trigger,
 	}, 8*time.Second)
 	if err != nil {
 		return "", c, s.explainBusy(nodeID, err)
+	}
+	if trigger == hubproto.TriggerAuto {
+		s.markAutoSource(nodeID, c.ContainerID)
 	}
 	if msg == "" {
 		msg = "已开始更新"
 	}
 	return msg, c, nil
+}
+
+// markAutoSource 记下「这台机器的这个容器刚下发了自动更新」。
+func (s *Server) markAutoSource(nodeID int64, containerID string) {
+	s.autoSrcMu.Lock()
+	defer s.autoSrcMu.Unlock()
+	if s.autoSrc == nil {
+		s.autoSrc = map[string]time.Time{}
+	}
+	now := time.Now()
+	for k, at := range s.autoSrc {
+		if now.Sub(at) > 2*time.Minute {
+			delete(s.autoSrc, k)
+		}
+	}
+	s.autoSrc[autoSourceKey(nodeID, containerID)] = now
+}
+
+// takeAutoSource 在 start 事件到达时认领自动来源，认领一次就清掉。
+func (s *Server) takeAutoSource(nodeID int64, containerID string) bool {
+	if containerID == "" {
+		return false
+	}
+	s.autoSrcMu.Lock()
+	defer s.autoSrcMu.Unlock()
+	k := autoSourceKey(nodeID, containerID)
+	at, ok := s.autoSrc[k]
+	if !ok || time.Since(at) > 2*time.Minute {
+		delete(s.autoSrc, k)
+		return false
+	}
+	delete(s.autoSrc, k)
+	return true
+}
+
+func autoSourceKey(nodeID int64, containerID string) string {
+	return fmt.Sprintf("%d:%s", nodeID, containerID)
 }
 
 // PullContainer 只让节点把镜像拉下来，不重建容器。
@@ -487,13 +541,17 @@ func (s *Server) trackTask(nodeID int64, nodeName string, ev hubproto.Event, tas
 			}
 			ref = c.ImageRef
 		}
+		trigger := ev.Trigger
+		if s.takeAutoSource(nodeID, ev.ContainerID) {
+			trigger = hubproto.TriggerAuto
+		}
 		id, err := s.st.CreateTask(&model.Task{
 			ImageRef:      ref,
 			ContainerID:   ev.ContainerID,
 			ContainerName: name,
 			NodeID:        nodeID,
 			NodeName:      nodeName,
-			TriggeredBy:   "hub",
+			TriggeredBy:   hubproto.HubTaskTrigger(trigger),
 		})
 		if err != nil {
 			s.log.Warn("创建远端任务记录失败", "node", nodeName, "err", err)

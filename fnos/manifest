@@ -1,5 +1,5 @@
 appname               = Autodocker
-version               = 2.4.0
+version               = 2.5.0
 display_name          = Docker 更新助手
 desc                  = 自动巡检本机 Docker 镜像，发现新版本推送到飞书、Telegram 或钉钉，点一下按钮即可完成容器重建；容器与镜像分开管理，无用镜像可一键清理。支持网页控制台、更新历史与一键回滚。
 platform              = x86
@@ -7,7 +7,7 @@ source                = thirdparty
 maintainer            = 无辣
 maintainer_url        = https://blog.1day.vip
 distributor           = 无辣
-os_min_version        = 0.9.0
+os_min_version        = 1.1.3100
 desktop_uidir         = ui
 desktop_applaunchname = Autodocker.Main
 
@@ -16,4 +16,4 @@ service_port          = 19999
 checkport             = true
 disable_authorization_path = true
 
-changelog             = 【功能更新】新增容器级自动更新（自动/手动、成功通知可选每次/每天汇总/不通知，失败始终提醒），每天汇总可选发送时间；开机延时 10 分钟再巡检避开服务未就绪；首页待更新区补上远程节点明细。【Bug 修复】修复自动更新后容器从列表消失、开机误推确认卡片、每日汇总到点不推送与跨天漏报、换源后同一镜像挂多引用删除报 409 的问题。
+changelog             = 【功能更新】节点设备支持自动更新与按节点控制；拉取镜像自动切换已配加速源；【体验优化】日报与即时通知按 Hub/节点分组彩色排版，更新历史来源区分自动与手动；【问题修复】统一网关修复 HTTPS 桌面白屏，更新中断后手机卡片不再卡「更新中」，历史来源自动校正（需飞牛 ≥ 1.1.3100）。

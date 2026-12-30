@@ -414,7 +414,7 @@ main { padding: 0; }
 .cell.col-kind { flex: 0 0 92px; }
 .cell.col-mode { flex: 0 0 116px; }
 .cell.col-updmode { flex: 0 0 106px; }
-.cell.col-src { flex: 0 0 84px; }
+.cell.col-src { flex: 0 0 112px; }
 .cell.col-cost { flex: 0 0 92px; }
 .cell.col-time { flex: 0 0 152px; }
 .cell.col-status { flex: 0 0 96px; display: flex; align-items: center; justify-content: center; }
@@ -1027,6 +1027,15 @@ main { padding: 0; }
 .nrow-ver .was { color: var(--ink-3); }
 .nrow-ver .arrow { color: var(--ink-3); }
 .nrow-ver .now { color: var(--seal); }
+.nrow-mode {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.nrow-mode .mode-select { font-size: 11.5px; padding: 2px 16px 2px 4px; }
 .nrow-act { flex: 0 0 auto; }
 .nrow .cell-err { margin-top: 5px; }
 /* 节点容器行里只有一个「更新」按钮，用不着很宽 */

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -89,6 +90,11 @@ func run() error {
 		logger.Warn("已清理上次异常中断的更新任务", "count", n)
 	}
 
+	// 老库里节点自动更新与手动下发都记成 hub，借静默通知与流水回填来源。
+	if n, rerr := st.BackfillAutoTaskTriggers(); rerr == nil && n > 0 {
+		logger.Info("已回填历史节点自动更新来源", "count", n)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -127,6 +133,8 @@ func run() error {
 
 	up := updater.New(dk, st, updater.Options{
 		PullTimeout:       cfg.PullTimeout,
+		PullMirrorTimeout: cfg.PullMirrorTimeout,
+		Mirrors:           registry.ParseMirrors(cfg.RegistryMirror),
 		StopTimeoutSec:    30,
 		HealthCheckWait:   cfg.HealthCheckWait,
 		RollbackOnFailure: cfg.RollbackOnFailure,
@@ -163,11 +171,12 @@ func run() error {
 	var settingsOwner atomic.Pointer[api.Server]
 
 	hubsrv := hubserver.New(hubserver.Config{
-		Version:      selfcheck.Version,
-		ScanInterval: int(cfg.ScanInterval / time.Second),
-		Notifier:     nt,
-		OnOp:         nt.NodeOpEvent,
-		AgentImage:   selfcheck.AgentImage(cfg.AgentImage),
+		Version:        selfcheck.Version,
+		ScanInterval:   int(cfg.ScanInterval / time.Second),
+		Notifier:       nt,
+		OnOp:           nt.NodeOpEvent,
+		AutoUpdateNode: nt.AutoUpdateRemote,
+		AgentImage:     selfcheck.AgentImage(cfg.AgentImage),
 		AutoUpgrade: func() bool {
 			srv := settingsOwner.Load()
 			return srv != nil && srv.AgentAutoUpgrade()
@@ -231,12 +240,21 @@ func run() error {
 	nt.SetAutoNotifyPolicy(func() model.AutoNotifyPolicy {
 		return settingsOwner.Load().LoadSettings().AutoNotifyPolicy
 	})
+	// 节点自动更新与本机巡检共用开机延时窗口，避免 Agent 一连上就抢跑。
+	nt.SetStartupAt(func() time.Time { return startupAt })
 	// 以持久化设置为准（环境变量只作首次启动的初值）。
 	// 飞书凭据也走这里下发，所以长连接在应用了设置之后就已经就绪 ——
 	// 用户装完在网页里补填凭据时，保存动作会再次调用同一入口把它拉起来，
 	// 不需要重启进程，因此这里不再单独启动长连接。
 	settings := srv.LoadSettings()
 	srv.ApplySettings(settings)
+
+	// 上次若被强制退出，手动更新可能停在「更新中」：任务表已被 RecoverStaleTasks
+	// 标失败，但通知卡片还卡着且没有按钮。必须在渠道凭据下发后（ApplySettings）
+	// 收尾，这样 editDelivery 才能把手机上的卡片也改成带「重试更新」的失败态。
+	if n := nt.RecoverInterruptedUpdates(); n > 0 {
+		logger.Warn("已收尾上次中断的更新卡片", "count", n)
+	}
 
 	if msg := configHints(settings); msg != "" {
 		logger.Warn("配置提示：" + msg)
@@ -250,10 +268,47 @@ func run() error {
 	// 自检每天一次，开关读的是设置页里那一份（改了立即生效，不必重启）
 	go self.Loop(ctx, func() bool { return srv.LoadSettings().CheckUpdates })
 
+	baseHandler := srv.Handler()
 	httpSrv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
-		Handler:           srv.Handler(),
+		Handler:           baseHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	// 显式用 tcp4（AF_INET）只监听 IPv4：飞牛应用审核要求不得监听公网 IPv6，
+	// 即使地址被误写成 ":port" 也不会落入 Go 的 IPv6 双栈监听。
+	ln, err := net.Listen("tcp4", cfg.ListenAddr())
+	if err != nil {
+		return err
+	}
+
+	// 飞牛统一网关：额外监听 Unix Socket（仅 fpk 运行时由 run.sh 传入 GATEWAY_SOCKET）。
+	// 桌面入口走 https://<NAS>/app/Autodocker，由网关鉴权后转发到本 Socket，
+	// 避开 HTTPS 桌面里 iframe 加载 http://<NAS>:19999 被 Mixed Content 拦截成白屏。
+	// 19999 端口仍保留：直连、节点 Agent 与外部推送接口都还要走它。
+	var gwSrv *http.Server
+	if cfg.GatewaySocket != "" {
+		if err := os.Remove(cfg.GatewaySocket); err != nil && !os.IsNotExist(err) {
+			_ = ln.Close()
+			return fmt.Errorf("清理网关 Socket 失败: %w", err)
+		}
+		gwLn, gerr := net.Listen("unix", cfg.GatewaySocket)
+		if gerr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("监听网关 Socket %s 失败: %w", cfg.GatewaySocket, gerr)
+		}
+		// 网关进程与包用户不一定是同一个 uid，按飞牛官方示例放开 Socket 文件权限。
+		if err := os.Chmod(cfg.GatewaySocket, 0o666); err != nil {
+			logger.Warn("设置网关 Socket 权限失败", "path", cfg.GatewaySocket, "err", err)
+		}
+		gwSrv = &http.Server{
+			Handler:           api.GatewayPrefixHandler(baseHandler, cfg.GatewayPrefix),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			if err := gwSrv.Serve(gwLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("统一网关监听退出", "err", err)
+			}
+		}()
+		logger.Info("已接入飞牛统一网关", "socket", cfg.GatewaySocket, "prefix", cfg.GatewayPrefix)
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -265,6 +320,9 @@ func run() error {
 		shutdownCtx, c := context.WithTimeout(context.Background(), 10*time.Second)
 		defer c()
 		_ = httpSrv.Shutdown(shutdownCtx)
+		if gwSrv != nil {
+			_ = gwSrv.Shutdown(shutdownCtx)
+		}
 	}()
 
 	logger.Info("AutoDocker 已启动",
@@ -274,8 +332,11 @@ func run() error {
 		"feishu_ready", fs.Configured(),
 		"auth_enabled", cfg.AdminPassword != "")
 
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	if gwSrv != nil {
+		_ = os.Remove(cfg.GatewaySocket)
 	}
 
 	nt.Close()
@@ -286,10 +347,12 @@ func run() error {
 // 首扫与定时扫描共用这个起点：扫描间隔设得再短（最小 30 秒）也绕不过延时。
 const startupScanDelay = 10 * time.Minute
 
+// 本机巡检与节点自动更新共用这一个开机延时终点。
+var startupAt = time.Now().Add(startupScanDelay)
+
 // scheduler 周期性触发扫描。用固定的短 tick 轮询「是否到点」，
 // 这样在页面修改扫描间隔后无需重启即可生效。
 func scheduler(ctx context.Context, sc *scanner.Scanner, srv *api.Server, nt *notify.Service, logger *slog.Logger) {
-	startupAt := time.Now().Add(startupScanDelay)
 	last := startupAt
 	firstScan := true
 
@@ -402,6 +465,8 @@ func runAgent(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 	// 判定（要不要更新、更新到哪个 tag）仍留在 Agent 这边，Hub 只说重建谁。
 	up := updater.New(dk, st, updater.Options{
 		PullTimeout:       cfg.PullTimeout,
+		PullMirrorTimeout: cfg.PullMirrorTimeout,
+		Mirrors:           registry.ParseMirrors(cfg.RegistryMirror),
 		StopTimeoutSec:    30,
 		HealthCheckWait:   cfg.HealthCheckWait,
 		RollbackOnFailure: cfg.RollbackOnFailure,

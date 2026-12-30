@@ -109,6 +109,7 @@ func (s *Store) migrate() error {
 			compose_project   TEXT    NOT NULL DEFAULT '',
 			member_count      INTEGER NOT NULL DEFAULT 1,
 			deliveries        TEXT    NOT NULL DEFAULT '',
+			triggered_by      TEXT    NOT NULL DEFAULT '',
 			created_at        INTEGER NOT NULL DEFAULT 0,
 			updated_at        INTEGER NOT NULL DEFAULT 0
 		)`,
@@ -175,20 +176,24 @@ func (s *Store) migrate() error {
 			value TEXT NOT NULL DEFAULT ''
 		)`,
 
-		// 每个容器的更新模式。独立于 images：节点快照每轮全量替换，
-		// 模式存那会被冲掉；容器还没进监控列表时也该能预设。
+		// 每个容器的更新模式，按 (node_id, name) 区分：node_id=0 是本机，>0 是节点。
+		// 独立于 images：节点快照每轮全量替换，模式存那会被冲掉；
+		// 容器还没进监控列表时也该能预设。
 		`CREATE TABLE IF NOT EXISTS container_targets (
-			name      TEXT PRIMARY KEY,
-			mode      TEXT NOT NULL DEFAULT 'notify',
-			updated_at INTEGER NOT NULL DEFAULT 0
+			node_id   INTEGER NOT NULL DEFAULT 0,
+			name      TEXT    NOT NULL,
+			mode      TEXT    NOT NULL DEFAULT 'notify',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (node_id, name)
 		)`,
 
 		// 自动更新结果的流水，汇总按「上次通知到现在」取窗口。
 		// at 是 Unix 毫秒：字符串比较只在时区偏移一致时才等于时间序。
 		`CREATE TABLE IF NOT EXISTS auto_notify_events (
-			id     INTEGER PRIMARY KEY AUTOINCREMENT,
-			at     INTEGER NOT NULL DEFAULT 0,
-			detail TEXT    NOT NULL DEFAULT ''
+			id        INTEGER PRIMARY KEY AUTOINCREMENT,
+			at        INTEGER NOT NULL DEFAULT 0,
+			detail    TEXT    NOT NULL DEFAULT '',
+			node_name TEXT    NOT NULL DEFAULT ''
 		)`,
 
 		// 2.3.x 早期按自然日聚合的去重账本，已被上面的流水表取代。
@@ -309,6 +314,9 @@ var notificationAddedColumns = []struct{ name, ddl string }{
 	// 老记录一律 member_count=1，语义上等同于「单容器提醒」。
 	{"compose_project", "TEXT NOT NULL DEFAULT ''"},
 	{"member_count", "INTEGER NOT NULL DEFAULT 1"},
+	// 「auto」表示这条通知是自动更新落下的静默记录（不推待确认卡片），
+	// 结果回写时据此按自动更新策略推送，而不是当成用户手动点的那次。
+	{"triggered_by", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // taskAddedColumns 是 1.8.2 起为 tasks 表新增的列。
@@ -334,7 +342,78 @@ func (s *Store) addMissingColumns() error {
 	if err := s.addAutoNotifyDayColumns(); err != nil {
 		return err
 	}
-	return s.addNotificationColumns()
+	if err := s.addAutoNotifyEventColumns(); err != nil {
+		return err
+	}
+	if err := s.addNotificationColumns(); err != nil {
+		return err
+	}
+	return s.migrateContainerTargets()
+}
+
+// migrateContainerTargets 把老库的 container_targets 从「name 单主键」迁到
+// 「(node_id, name) 复合主键」，让本机与节点、不同节点之间的同名容器各管各的。
+//
+// 老库原来只有 name 主键，同名容器没法分别设模式，所以必须先 ALTER 补列、
+// 再重建表换主键。全在事务里做，中断不会留下半张表。
+func (s *Store) migrateContainerTargets() error {
+	have, err := s.tableColumns("container_targets")
+	if err != nil {
+		return err
+	}
+	if !have["node_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE container_targets ADD COLUMN node_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("补列 container_targets.node_id 失败: %w", err)
+		}
+	}
+
+	// 检查主键是否已包含 node_id：新库建表时就是复合主键，跳过重建。
+	rows, err := s.db.Query(`PRAGMA table_info(container_targets)`)
+	if err != nil {
+		return err
+	}
+	pk := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, key int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &key); err != nil {
+			rows.Close()
+			return err
+		}
+		if key > 0 {
+			pk[name] = true
+		}
+	}
+	rows.Close()
+	if pk["node_id"] && pk["name"] && len(pk) == 2 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []string{
+		`CREATE TABLE container_targets_new (
+			node_id   INTEGER NOT NULL DEFAULT 0,
+			name      TEXT    NOT NULL,
+			mode      TEXT    NOT NULL DEFAULT 'notify',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (node_id, name)
+		)`,
+		`INSERT INTO container_targets_new(node_id, name, mode, updated_at)
+		 SELECT node_id, name, mode, updated_at FROM container_targets`,
+		`DROP TABLE container_targets`,
+		`ALTER TABLE container_targets_new RENAME TO container_targets`,
+	}
+	for _, q := range stmts {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("迁移更新模式表失败: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
 // autoNotifyDayAddedColumns 是 2.3.6 起为每日汇总账本新增的列。
@@ -358,6 +437,30 @@ func (s *Store) addAutoNotifyDayColumns() error {
 		}
 		if _, err := s.db.Exec("ALTER TABLE auto_notify_days ADD COLUMN " + col.name + " " + col.ddl); err != nil {
 			return fmt.Errorf("补列 %s 失败: %w", col.name, err)
+		}
+	}
+	return nil
+}
+
+// autoNotifyEventAddedColumns 是 2.5.0 起为自动更新流水新增的列。
+//
+// 空串表示 Hub（本机），非空表示对应节点；日报据此把本机与各节点分开列，
+// 不再把节点名硬拼进明细文本里。老库缺列会导致 SELECT 直接报错，必须补。
+var autoNotifyEventAddedColumns = []struct{ name, ddl string }{
+	{"node_name", "TEXT NOT NULL DEFAULT ''"},
+}
+
+func (s *Store) addAutoNotifyEventColumns() error {
+	have, err := s.tableColumns("auto_notify_events")
+	if err != nil {
+		return err
+	}
+	for _, col := range autoNotifyEventAddedColumns {
+		if have[col.name] {
+			continue
+		}
+		if _, err := s.db.Exec("ALTER TABLE auto_notify_events ADD COLUMN " + col.name + " " + col.ddl); err != nil {
+			return fmt.Errorf("补列 auto_notify_events.%s 失败: %w", col.name, err)
 		}
 	}
 	return nil

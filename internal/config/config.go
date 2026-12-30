@@ -32,6 +32,12 @@ type Config struct {
 	StaticDir string
 	LogLevel  string
 
+	// 飞牛统一网关（仅 fpk 运行时由 run.sh 设置有值；Docker / 裸跑为空）。
+	// 网关把 /app/Autodocker/... 的请求经 Unix Socket 转给本服务，
+	// 桌面入口走 https://<NAS>/app/Autodocker，避免 HTTPS 下 iframe 加载 http 端口被拦截成白屏。
+	GatewaySocket string // Unix Socket 路径，如 <TRIM_APPDEST>/app.sock
+	GatewayPrefix string // URL 前缀，如 /app/Autodocker（已规范化，无尾斜杠）
+
 	// Docker
 	DockerHost string
 
@@ -75,6 +81,7 @@ type Config struct {
 	RequireConfirm    bool // 是否需要用户点击卡片按钮确认
 	UpdateTimeout     time.Duration
 	PullTimeout       time.Duration
+	PullMirrorTimeout time.Duration // 单个加速源的最长等待，超时自动换下一个源
 	HealthCheckWait   time.Duration
 	RollbackOnFailure bool
 	SelfContainer     string // 自身容器名，禁止自更新
@@ -90,6 +97,28 @@ type Config struct {
 	PublicBaseURL string // 构建卡片回调/回跳链接用
 }
 
+// ListenAddr 返回 HTTP 服务的监听地址。
+//
+// 固定只绑 0.0.0.0（IPv4 全网卡），不提供 IPv6 监听能力：飞牛应用审核要求
+// 不得监听公网 IPv6（Go 里写 ":port" 会同时监听 [::]:port，暴露到公网 IPv6）。
+// main 里再用 tcp4 显式锁死 AF_INET，确保任何情况下都不会绑到 IPv6。
+func (c *Config) ListenAddr() string {
+	return fmt.Sprintf("0.0.0.0:%d", c.Port)
+}
+
+// normalizeGatewayPrefix 把网关前缀整理成 /app/xxx 形式（无尾斜杠）。
+// 空串或 "/" 表示不启用前缀适配。
+func normalizeGatewayPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "/" {
+		return ""
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	return strings.TrimRight(s, "/")
+}
+
 // Load 从环境变量装载配置。
 func Load() (*Config, error) {
 	c := &Config{
@@ -102,6 +131,8 @@ func Load() (*Config, error) {
 		DBPath:                  envStr("DB_PATH", "/data/autodocker.db"),
 		StaticDir:               envStr("STATIC_DIR", "./web"),
 		LogLevel:                envStr("LOG_LEVEL", "info"),
+		GatewaySocket:           envStr("GATEWAY_SOCKET", ""),
+		GatewayPrefix:           normalizeGatewayPrefix(envStr("GATEWAY_PREFIX", "")),
 		DockerHost:              envStr("DOCKER_HOST", "unix:///var/run/docker.sock"),
 		ScanInterval:            time.Duration(envInt("SCAN_INTERVAL", 3600)) * time.Second,
 		Watch:                   envList("WATCH"),
@@ -130,6 +161,7 @@ func Load() (*Config, error) {
 		RequireConfirm:          envBool("REQUIRE_CONFIRM", true),
 		UpdateTimeout:           time.Duration(envInt("UPDATE_TIMEOUT", 300)) * time.Second,
 		PullTimeout:             time.Duration(envInt("PULL_TIMEOUT", 1800)) * time.Second,
+		PullMirrorTimeout:       time.Duration(envInt("PULL_MIRROR_TIMEOUT", 480)) * time.Second,
 		HealthCheckWait:         time.Duration(envInt("HEALTH_CHECK_WAIT", 20)) * time.Second,
 		RollbackOnFailure:       envBool("ROLLBACK_ON_FAILURE", true),
 		SelfContainer:           envStr("SELF_CONTAINER", "autodocker"),

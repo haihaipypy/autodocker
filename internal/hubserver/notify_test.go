@@ -332,3 +332,48 @@ func TestReportGroupsComposeProject(t *testing.T) {
 		t.Errorf("同一版本不该重复推送，实际累计 %d 条", got)
 	}
 }
+
+// 节点上设成自动更新的容器直接分流到自动更新链路，不推「是否更新」卡片；
+// 同一次上报里没设自动更新的容器照常推卡片。
+func TestNotifyUpdatesSplitsAutoTargets(t *testing.T) {
+	srv, st, _, nodeID, nf := newNotifyHub(t)
+	got := make(chan []model.NodeContainer, 1)
+	srv.cfg.AutoUpdateNode = func(_ context.Context, id int64, name string, list []model.NodeContainer) {
+		got <- list
+	}
+	if err := st.SetContainerTargetForNode(nodeID, "auto-web", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	list := []model.NodeContainer{
+		{
+			NodeID: nodeID, ContainerID: "c1", ContainerName: "auto-web",
+			ImageRef: "nginx:1.25", LocalTag: "1.24", LatestTag: "1.25",
+			LocalDigest: "sha256:aaa", RemoteDigest: "sha256:bbb",
+			Origin: "container", Status: "new_version_tag",
+		},
+		{
+			NodeID: nodeID, ContainerID: "c2", ContainerName: "manual-web",
+			ImageRef: "redis:7.2", LocalTag: "7.1", LatestTag: "7.2",
+			LocalDigest: "sha256:ccc", RemoteDigest: "sha256:ddd",
+			Origin: "container", Status: "new_version_tag",
+		},
+	}
+	srv.notifyUpdates(nodeID, "1panel", list)
+
+	select {
+	case auto := <-got:
+		if len(auto) != 1 || auto[0].ContainerName != "auto-web" {
+			t.Fatalf("自动更新应只收到 auto-web，实际 %+v", auto)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("自动更新没有被调用")
+	}
+	select {
+	case <-nf.when:
+	case <-time.After(2 * time.Second):
+		t.Fatal("手动目标没有推送提醒")
+	}
+	if n, ok := nf.last(); !ok || n.ContainerName != "manual-web" {
+		t.Fatalf("只应推手动目标的卡片，实际 %+v", n)
+	}
+}

@@ -14,7 +14,7 @@ const notifCols = `id, image_ref, container_id, container_name, node_id, node_na
 	version_key, kind, title, body,
 	local_summary, remote_summary, local_tag, latest_tag, aliases, read,
 	channel, chat_ref, message_id, card_state, card_detail,
-	compose_project, member_count, deliveries,
+	compose_project, member_count, deliveries, triggered_by,
 	created_at, updated_at`
 
 func scanNotification(sc rowScanner) (model.Notification, error) {
@@ -32,7 +32,7 @@ func scanNotification(sc rowScanner) (model.Notification, error) {
 		&n.VersionKey, &n.Kind, &n.Title, &n.Body,
 		&n.LocalSummary, &n.RemoteSummary, &n.LocalTag, &n.LatestTag, &aliasesJSON, &read,
 		&channel, &n.ChatRef, &n.MessageID, &n.CardState, &n.CardDetail,
-		&n.ComposeProject, &n.MemberCount, &deliveriesJSON, &createdAt, &updatedAt,
+		&n.ComposeProject, &n.MemberCount, &deliveriesJSON, &n.TriggeredBy, &createdAt, &updatedAt,
 	)
 	if err != nil {
 		return n, err
@@ -161,14 +161,14 @@ func createNotification(q queryRower, n *model.Notification) (int64, error) {
 			kind, title, body,
 			local_summary, remote_summary, local_tag, latest_tag, aliases, read,
 			channel, chat_ref, message_id, card_state, card_detail,
-			compose_project, member_count, deliveries, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			compose_project, member_count, deliveries, triggered_by, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		RETURNING id`,
 		n.ImageRef, n.ContainerID, n.ContainerName, n.NodeID, n.NodeName, n.VersionKey,
 		string(n.Kind), n.Title, n.Body,
 		n.LocalSummary, n.RemoteSummary, n.LocalTag, n.LatestTag, string(aliases), b2i(n.Read),
 		string(n.Channel), n.ChatRef, n.MessageID, string(n.CardState), n.CardDetail,
-		n.ComposeProject, n.MemberCount, string(deliveries),
+		n.ComposeProject, n.MemberCount, string(deliveries), n.TriggeredBy,
 		timeToTs(n.CreatedAt), timeToTs(now),
 	).Scan(&id)
 	if err != nil {
@@ -518,6 +518,47 @@ func (s *Store) ListUpdatingNodeNotifications(nodeID int64, containerID, contain
 		  WHERE node_id = ? AND card_state = ? AND id IN (`+strings.Join(ph, ",")+`)
 		  ORDER BY id DESC`,
 		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []model.Notification{}
+	for rows.Next() {
+		n, err := scanNotification(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ptrs := make([]*model.Notification, len(out))
+	for i := range out {
+		ptrs[i] = &out[i]
+	}
+	if err := s.attachMembers(ptrs); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListStaleLocalUpdatingNotifications 列出所有卡在「更新中」的本地通知（未走远端节点的）。
+//
+// 进程被杀时 runUpdate 的 goroutine 来不及写回结果，通知的 card_state 会永远停在
+// updating，而任务表已由 RecoverStaleTasks 标成失败 —— 网页显示「已失败」，手机卡片
+// 却停在「正在更新」且不带按钮。启动时用这个方法把它们捞出来收尾。
+//
+// 只捞本地（node_id=0）的：远端通知的收尾走节点回传的 done 事件，且进程重启后
+// Agent 可能还在跑，贸然标失败会把成功的更新误报成失败。
+func (s *Store) ListStaleLocalUpdatingNotifications() ([]model.Notification, error) {
+	rows, err := s.db.Query(
+		`SELECT `+notifCols+` FROM notifications
+		  WHERE card_state = ? AND node_id = 0
+		  ORDER BY id DESC`,
+		string(model.CardUpdating),
 	)
 	if err != nil {
 		return nil, err

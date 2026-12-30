@@ -77,6 +77,22 @@ const (
 	PhaseFailed   = "failed"
 )
 
+// TriggerAuto 标记这条指令由「节点自动更新」触发，而非用户在页面或卡片上手动下发。
+//
+// 放在 Cmd / Event 里透传，让末端任务的来源能写清是自动还是手动；
+// 老 Agent 不认识这个字段，回传时留空，Hub 侧按手动下发处理，不会误标。
+const TriggerAuto = "auto"
+
+// HubTaskTrigger 把指令来源翻成更新历史里存的 triggered_by。
+//
+// 两端共用一处映射，避免 Hub 记「节点自动更新」而 Agent 记「hub」。
+func HubTaskTrigger(trigger string) string {
+	if trigger == TriggerAuto {
+		return "hub_auto"
+	}
+	return "hub"
+}
+
 // ErrBusy Agent 拒收指令时的原话：目标上已经有一个更新 / 拉取在跑。
 //
 // 定成常量是为了让两头说同一句话 —— Agent 拿它回执，Hub 那边靠 IsBusy 认它。
@@ -242,6 +258,9 @@ type Cmd struct {
 	// 用户在 Hub 关掉之后节点仍会照删，那个开关就成了摆设。
 	// nil 表示老 Hub 没发（按节点自己的默认走），与「显式关闭」必须分开。
 	PruneImage *bool `json:"prune_image,omitempty"`
+
+	// update 用：触发来源，TriggerAuto 表示节点自动更新，空串表示手动下发。
+	Trigger string `json:"trigger,omitempty"`
 }
 
 // Event 一次耗时操作的中间状态。
@@ -256,6 +275,7 @@ type Event struct {
 	ContainerName string `json:"container_name,omitempty"`
 	Message       string `json:"message,omitempty"`
 	TaskID        int64  `json:"task_id,omitempty"`
+	Trigger       string `json:"trigger,omitempty"` // 原样回传 Cmd.Trigger
 	At            int64  `json:"at"`
 }
 

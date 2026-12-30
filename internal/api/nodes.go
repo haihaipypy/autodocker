@@ -147,6 +147,8 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "删除失败: "+err.Error())
 		return
 	}
+	// 这台机器上的自动更新模式一并清掉，避免同名节点重建后误继承旧设置。
+	_ = s.st.DeleteContainerTargetsForNode(id)
 	writeOK(w, map[string]any{"ok": true})
 }
 
@@ -278,7 +280,7 @@ func (s *Server) handleNodeUpdate(w http.ResponseWriter, r *http.Request) {
 
 	// 指令的拼装统一在 hubserver.UpdateContainer 里 —— 卡片按钮也走同一个入口。
 	// 否则两条路各拼一次，迟早出现「网页能更、卡片点不动」这种一半好一半坏的状态。
-	msg, _, err := s.hub.UpdateContainer(id, req.ContainerID, item.ContainerName)
+	msg, _, err := s.hub.UpdateContainer(id, req.ContainerID, item.ContainerName, "")
 	if err != nil {
 		text := err.Error()
 		// 「不支持的指令」是 Agent 侧 handleCmd 的 default 分支固定文案。

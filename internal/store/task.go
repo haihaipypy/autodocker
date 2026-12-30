@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/haihaipypy/autodocker/internal/model"
@@ -130,6 +131,130 @@ func (s *Store) HasRunningTask(containerID string) (bool, error) {
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// BackfillAutoTaskTriggers 把老库里统一记成 hub 的「节点自动更新」任务认回来。
+//
+// 2.4.9 之前 Hub 下发的自动与手动更新都落 triggered_by='hub'，单看任务表分不出来；
+// 但自动更新下发前必建一条 triggered_by='auto' 的静默通知，daily 策略成功时还会
+// 记一条 auto_notify_events 流水。按「容器名 + 节点名 + 时刻」对上就能精确回填，
+// 避免把自动更新误标成「节点手动更新」。只改历史 hub 记录，不碰已区分过的新数据。
+func (s *Store) BackfillAutoTaskTriggers() (int64, error) {
+	type autoMark struct {
+		containerName string
+		nodeName      string
+		at            int64 // Unix 秒
+		byFinished    bool  // 通知对齐开始的时刻，流水对齐结束的时刻
+	}
+	var marks []autoMark
+
+	nRows, err := s.db.Query(`SELECT container_name, node_name, created_at FROM notifications WHERE triggered_by = 'auto'`)
+	if err != nil {
+		return 0, err
+	}
+	for nRows.Next() {
+		var m autoMark
+		if err := nRows.Scan(&m.containerName, &m.nodeName, &m.at); err != nil {
+			nRows.Close()
+			return 0, err
+		}
+		marks = append(marks, m)
+	}
+	if err := nRows.Err(); err != nil {
+		nRows.Close()
+		return 0, err
+	}
+	nRows.Close()
+
+	// 流水兜底：2.4.8 之前没有 node_name 列，节点名拼在 detail 开头。
+	eRows, err := s.db.Query(`SELECT at, detail, node_name FROM auto_notify_events`)
+	if err != nil {
+		return 0, err
+	}
+	for eRows.Next() {
+		var ms int64
+		var detail, nodeName string
+		if err := eRows.Scan(&ms, &detail, &nodeName); err != nil {
+			eRows.Close()
+			return 0, err
+		}
+		idx := strings.Index(detail, "：")
+		if idx <= 0 {
+			continue
+		}
+		head := detail[:idx]
+		if p := strings.LastIndex(head, " · "); p >= 0 {
+			if nodeName == "" {
+				nodeName = head[:p]
+			}
+			head = head[p+len(" · "):]
+		}
+		marks = append(marks, autoMark{
+			containerName: head,
+			nodeName:      nodeName,
+			at:            ms / 1000,
+			byFinished:    true,
+		})
+	}
+	if err := eRows.Err(); err != nil {
+		eRows.Close()
+		return 0, err
+	}
+	eRows.Close()
+	if len(marks) == 0 {
+		return 0, nil
+	}
+
+	tRows, err := s.db.Query(`SELECT id, container_name, node_name, created_at, finished_at FROM tasks WHERE triggered_by = 'hub'`)
+	if err != nil {
+		return 0, err
+	}
+	var ids []int64
+	for tRows.Next() {
+		var id, createdAt, finishedAt int64
+		var name, nodeName string
+		if err := tRows.Scan(&id, &name, &nodeName, &createdAt, &finishedAt); err != nil {
+			tRows.Close()
+			return 0, err
+		}
+		for _, m := range marks {
+			if m.containerName != name || m.containerName == "" {
+				continue
+			}
+			// 老流水里节点名为空或「远程节点」时不校验节点，避免误漏。
+			if m.nodeName != "" && m.nodeName != "远程节点" && m.nodeName != nodeName {
+				continue
+			}
+			at := createdAt
+			if m.byFinished {
+				at = finishedAt
+			}
+			if at <= 0 || abs64(m.at-at) > 180 {
+				continue
+			}
+			ids = append(ids, id)
+			break
+		}
+	}
+	if err := tRows.Err(); err != nil {
+		tRows.Close()
+		return 0, err
+	}
+	tRows.Close()
+
+	for _, id := range ids {
+		if _, err := s.db.Exec(`UPDATE tasks SET triggered_by = 'hub_auto' WHERE id = ?`, id); err != nil {
+			return 0, err
+		}
+	}
+	return int64(len(ids)), nil
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // RecoverStaleTasks 把重启前遗留的「执行中」任务标记为失败，

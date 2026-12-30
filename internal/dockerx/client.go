@@ -555,6 +555,128 @@ func (c *Client) PullImage(ctx context.Context, reference string, logf func(form
 	return nil
 }
 
+// PullOptions 多源拉取参数。
+//
+// Mirrors 是加速源主机列表（按优先级），StallLimit 是单个源的最长等待。
+// 只接管 Docker Hub：公共加速站不代理 ghcr.io / quay.io / 私有仓库。
+type PullOptions struct {
+	Mirrors    []string
+	StallLimit time.Duration
+	Logf       func(format string, args ...any)
+}
+
+// PullImageWithMirrors 按加速源顺序逐个尝试拉取，某个源失败或停滞就换下一个。
+//
+// Docker 守护进程的 registry-mirrors 只在「源连不上」时才回退，一旦某个源返回
+// manifest 就锁死它拉完所有层；某一层卡住时不会自动切源，只能干等外层超时。
+// 这里改用 Docker 官方支持的「前缀式拉取 + 打回原引用」：
+// 直接把加速源主机拼到镜像名前面（docker.1ms.run/repo:tag）走 /images/create，
+// 成功后用 /images/{name}/tag 打回原引用，再摘掉临时前缀 tag。
+// 这样每一源都能独立限时，失败立即换下一个，容器重建仍用原引用。
+func (c *Client) PullImageWithMirrors(ctx context.Context, reference string, opt PullOptions) error {
+	mirrors := normalizeMirrors(opt.Mirrors)
+	if len(mirrors) == 0 || opt.StallLimit <= 0 {
+		return c.PullImage(ctx, reference, opt.Logf)
+	}
+	repo, tag := splitRef(reference)
+	// digest 引用或非 Docker Hub 仓库保持原样，交守护进程按自身配置处理。
+	if strings.Contains(repo, "@") {
+		return c.PullImage(ctx, reference, opt.Logf)
+	}
+	hubRepo, ok := isDockerHubRepo(repo)
+	if !ok {
+		return c.PullImage(ctx, reference, opt.Logf)
+	}
+	if tag == "" {
+		tag = "latest"
+	}
+	prefixedSuffix := ":" + tag
+
+	var errs []string
+	for _, m := range mirrors {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		prefixed := m + "/" + hubRepo + prefixedSuffix
+		if opt.Logf != nil {
+			opt.Logf("尝试加速源 %s 拉取 %s", m, reference)
+		}
+		pctx, cancel := context.WithTimeout(ctx, opt.StallLimit)
+		err := c.PullImage(pctx, prefixed, opt.Logf)
+		cancel()
+		if err != nil {
+			if opt.Logf != nil {
+				opt.Logf("加速源 %s 拉取失败，换下一个：%v", m, err)
+			}
+			errs = append(errs, fmt.Sprintf("%s: %v", m, err))
+			continue
+		}
+		// 打回原引用：容器 Config.Image 必须保持用户原来写的引用。
+		if err := c.TagImage(ctx, prefixed, repo, tag); err != nil {
+			return fmt.Errorf("加速源 %s 拉取成功但改回原引用失败: %w", m, err)
+		}
+		// 按引用删临时前缀 tag，不影响刚刚打好的原引用。
+		if err := c.RemoveImage(ctx, prefixed, false); err != nil && opt.Logf != nil {
+			opt.Logf("清理临时镜像引用失败（不影响更新）：%v", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("所有加速源均拉取失败：%s", strings.Join(errs, "；"))
+}
+
+// TagImage 给已有镜像再加一个引用（POST /images/{name}/tag）。
+func (c *Client) TagImage(ctx context.Context, source, repo, tag string) error {
+	q := url.Values{}
+	q.Set("repo", repo)
+	q.Set("tag", tag)
+	return c.doJSON(ctx, http.MethodPost, "/images/"+source+"/tag?"+q.Encode(), nil, nil)
+}
+
+func normalizeMirrors(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		s = strings.TrimPrefix(s, "https://")
+		s = strings.TrimPrefix(s, "http://")
+		if i := strings.IndexAny(s, "/?#"); i >= 0 {
+			s = s[:i]
+		}
+		s = strings.TrimRight(s, "/")
+		s = strings.ToLower(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// isDockerHubRepo 判断仓库属于 Docker Hub，并返回补上 library/ 后的规范路径。
+func isDockerHubRepo(repo string) (string, bool) {
+	first := repo
+	idx := strings.IndexByte(repo, '/')
+	if idx >= 0 {
+		first = repo[:idx]
+	}
+	knownHub := first == "docker.io" || first == "index.docker.io" || first == "registry.hub.docker.com"
+	if !knownHub && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		return "", false
+	}
+	rest := repo
+	if knownHub && idx >= 0 {
+		rest = repo[idx+1:]
+	}
+	if !strings.Contains(rest, "/") {
+		rest = "library/" + rest
+	}
+	return rest, true
+}
+
 // RemoveImage 删除镜像。imageRefOrID 可以是镜像 ID，也可以是完整的 repo:tag 引用。
 //
 // 优先传 repo:tag：同一个 image ID 挂着多个 tag 时（换加速源后新旧仓库指向

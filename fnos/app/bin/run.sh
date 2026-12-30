@@ -27,6 +27,14 @@ export STATIC_DIR="${TRIM_APPDEST:-.}/www"
 export LOG_LEVEL="${LOG_LEVEL:-info}"
 export DOCKER_HOST="${DOCKER_HOST:-unix:///var/run/docker.sock}"
 
+# 飞牛统一网关：桌面图标通过 https://<NAS>/app/Autodocker 经 Unix Socket 访问本服务。
+# HTTPS 桌面下 iframe 加载 http://<NAS>:19999 会被浏览器按 Mixed Content 拦截成白屏，
+# 走同源同协议的网关路径可避免；19999 仍保留给直连、节点 Agent 与外部推送。
+if [ -n "${TRIM_APPDEST:-}" ]; then
+    export GATEWAY_SOCKET="${TRIM_APPDEST}/app.sock"
+    export GATEWAY_PREFIX="/app/Autodocker"
+fi
+
 # 「每日汇总发送时间」按北京时间算。容器里往往没有 zoneinfo，
 # 二进制已内嵌 tzdata，这里把 TZ 定成默认时区；用户若在 config.env 里设过 TZ 则以其为准。
 export TZ="${TZ:-Asia/Shanghai}"
